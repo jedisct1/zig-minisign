@@ -1,4 +1,4 @@
-# zig-minisign
+# Minisign 2 (Zig implementation)
 
 A Zig implementation of [Minisign](https://jedisct1.github.io/minisign/).
 
@@ -6,7 +6,7 @@ A Zig implementation of [Minisign](https://jedisct1.github.io/minisign/).
 
 ## Compilation
 
-Requires the current `master` version of [Zig](https://ziglang.org).
+Requires [Zig](https://ziglang.org) 0.17.1 or newer.
 
 Compile with:
 
