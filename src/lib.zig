@@ -26,6 +26,14 @@ fn isPrintable(s: []const u8) bool {
     return true;
 }
 
+fn decodeBase64(dest: []u8, encoded: []const u8) !void {
+    const decoder = base64.standard.Decoder;
+    if (try decoder.calcSizeForSlice(encoded) != dest.len) {
+        return error.InvalidEncoding;
+    }
+    try decoder.decode(dest, encoded);
+}
+
 pub const Signature = struct {
     arena: heap.ArenaAllocator,
     untrusted_comment: []u8,
@@ -54,7 +62,7 @@ pub const Signature = struct {
         var it = mem.tokenizeScalar(u8, lines_str, '\n');
         const untrusted_comment = try allocator.dupe(u8, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
         var bin1: [74]u8 = undefined;
-        try base64.standard.Decoder.decode(&bin1, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
+        try decodeBase64(&bin1, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
         const trusted_comment_line = mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n");
         if (!mem.startsWith(u8, trusted_comment_line, "trusted comment: ")) {
             return error.InvalidEncoding;
@@ -65,7 +73,7 @@ pub const Signature = struct {
         }
         const trusted_comment = try allocator.dupe(u8, trusted_comment_raw);
         var bin2: [64]u8 = undefined;
-        try base64.standard.Decoder.decode(&bin2, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
+        try decodeBase64(&bin2, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
         const sig = Signature{
             .arena = arena,
             .untrusted_comment = untrusted_comment,
@@ -144,7 +152,7 @@ pub const PublicKey = struct {
             return error.InvalidEncoding;
         }
         var bin: [42]u8 = undefined;
-        try base64.standard.Decoder.decode(&bin, str);
+        try decodeBase64(&bin, str);
         const signature_algorithm = bin[0..2];
         if (bin[0] != 0x45 or (bin[1] != 0x64 and bin[1] != 0x44)) {
             return error.UnsupportedAlgorithm;
@@ -171,7 +179,7 @@ pub const PublicKey = struct {
             const encoded_ssh_key = it.next() orelse return error.InvalidEncoding;
             const pk_len = pk.key.len;
             var ssh_key: [4 + key_type.len + 4 + pk_len]u8 = undefined;
-            try base64.standard.Decoder.decode(&ssh_key, encoded_ssh_key);
+            try decodeBase64(&ssh_key, encoded_ssh_key);
             if (mem.readInt(u32, ssh_key[0..4], Endian.big) != key_type.len or
                 !mem.eql(u8, ssh_key[4..][0..key_type.len], key_type) or
                 mem.readInt(u32, ssh_key[4 + key_type.len ..][0..4], Endian.big) != pk.key.len)
@@ -382,7 +390,7 @@ pub const SecretKey = struct {
         // The encrypted part is: 8 (keynum) + 64 (sk) + 32 (chk) = 104 bytes
         // Total in file: 2 + 2 + 2 + 32 + 8 + 8 + 104 = 158 bytes
         var bin: [158]u8 = undefined;
-        try base64.standard.Decoder.decode(&bin, encoded_key);
+        try decodeBase64(&bin, encoded_key);
 
         var sk = SecretKey{
             .arena = arena,
