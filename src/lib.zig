@@ -285,7 +285,7 @@ pub const PublicKey = struct {
         var encoded_ssh_key: [Base64Encoder.calcSize(ssh_key.len)]u8 = undefined;
         _ = Base64Encoder.encode(&encoded_ssh_key, &ssh_key);
 
-        _ = fmt.bufPrint(buffer, "{s} {s} {s}{X}\n", .{ key_type, encoded_ssh_key, key_id_prefix, mem.readInt(u64, &pk.key_id, Endian.little) }) catch unreachable;
+        _ = fmt.bufPrint(buffer, "{s} {s} {s}{X:0>16}\n", .{ key_type, encoded_ssh_key, key_id_prefix, mem.readInt(u64, &pk.key_id, Endian.little) }) catch unreachable;
     }
 
     pub fn toFile(self: PublicKey, io: Io, path: []const u8) !void {
@@ -658,4 +658,11 @@ test "sign and verify a file" {
         sig.trusted_comment = sig.untrusted_comment;
         try testing.expectError(error.SignatureVerificationFailed, pk.verifyFile(testing.allocator, testing.io, fd, sig, true));
     }
+}
+
+test "SSH encoding" {
+    const pk = PublicKey{ .signature_algorithm = "Ed".*, .key_id = .{ 1, 2, 3, 4, 5, 6, 7, 0 }, .key = @splat(1) };
+    const ssh_key = pk.getSshKey();
+    var pks: [2]PublicKey = undefined;
+    try testing.expectEqualSlices(PublicKey, &.{ pk, pk }, try PublicKey.decode(&pks, &(ssh_key ++ ssh_key)));
 }
