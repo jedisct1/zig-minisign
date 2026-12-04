@@ -43,9 +43,9 @@ fn verify(allocator: mem.Allocator, io: Io, pks: []const PublicKey, path: []cons
     return if (had_key_id_mismatch) error.KeyIdMismatch else error.SignatureVerificationFailed;
 }
 
-fn generate(allocator: mem.Allocator, io: Io, sk_path: []const u8, pk_path: []const u8, password: ?[]const u8) !void {
+fn generate(allocator: mem.Allocator, io: Io, algorithm: SecretKey.Algorithm, sk_path: []const u8, pk_path: []const u8, password: ?[]const u8) !void {
     // Generate new keypair
-    var sk = try SecretKey.generate(allocator, io);
+    var sk = try SecretKey.generate(allocator, io, algorithm);
     defer sk.deinit();
 
     // Extract public key BEFORE encryption
@@ -220,6 +220,7 @@ const params = clap.parseParamsComptime(
     \\ -V, --verify                     Verify
     \\ -S, --sign                       Sign
     \\ -G, --generate                   Generate a new key pair
+    \\ -E, --ed25519                    Generate an Ed25519 key pair (with -G)
     \\ -R, --recreate                   Recreate public key from secret key
     \\ -K, --change-password            Change secret key password
     \\ -C, --convert                    Convert the given public key to SSH format
@@ -357,6 +358,12 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     defer if (default_sk_path) |path| gpa_allocator.free(path);
     const sk_path = sk_path_arg orelse default_sk_path;
 
+    if (res.args.ed25519 != 0 and !generate_mode) {
+        var stderr_writer = File.stderr().writer(io, &.{});
+        stderr_writer.interface.writeAll("Error: -E can only be used with -G, to generate a new key pair\n") catch {};
+        usage(io);
+    }
+
     // Handle key generation mode
     if (generate_mode) {
         if (sk_path == null) {
@@ -409,7 +416,8 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
 
         const pwd = if (password.len > 0) password else null;
 
-        try generate(arena.allocator(), io, sk_path.?, public_key_path, pwd);
+        const algorithm: SecretKey.Algorithm = if (res.args.ed25519 != 0) .Ed25519 else .SlhDsa;
+        try generate(arena.allocator(), io, algorithm, sk_path.?, public_key_path, pwd);
 
         if (quiet == 0) {
             var stdout_writer = File.stdout().writer(io, &.{});

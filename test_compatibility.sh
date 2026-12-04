@@ -79,7 +79,7 @@ fi
 
 # Test 2: Generate with minizign, sign with minizign, verify with minisign
 log_test "Generate(Zig) → Sign(Zig) → Verify(C)"
-printf "\n" | $MINIZIGN -G -s "$TEST_DIR/test2.key" -p "$TEST_DIR/test2.pub" >/dev/null 2>&1
+printf "\n" | $MINIZIGN -G -E -s "$TEST_DIR/test2.key" -p "$TEST_DIR/test2.pub" >/dev/null 2>&1
 printf "\n" | $MINIZIGN -S -s "$TEST_DIR/test2.key" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test2.txt.minisig" >/dev/null 2>&1
 if $MINISIGN -V -p "$TEST_DIR/test2.pub" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test2.txt.minisig" >/dev/null 2>&1; then
     log_pass
@@ -99,7 +99,7 @@ fi
 
 # Test 4: Generate with minizign, sign with minisign, verify with minizign
 log_test "Generate(Zig) → Sign(C) → Verify(Zig)"
-printf "\n" | $MINIZIGN -G -s "$TEST_DIR/test4.key" -p "$TEST_DIR/test4.pub" >/dev/null 2>&1
+printf "\n" | $MINIZIGN -G -E -s "$TEST_DIR/test4.key" -p "$TEST_DIR/test4.pub" >/dev/null 2>&1
 printf "\n" | $MINISIGN -S -s "$TEST_DIR/test4.key" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test4.txt.minisig" >/dev/null 2>&1
 if $MINIZIGN -V -p "$TEST_DIR/test4.pub" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test4.txt.minisig" >/dev/null 2>&1; then
     log_pass
@@ -119,7 +119,7 @@ fi
 
 # Test 6: Generate with minizign (with password), sign and verify cross-implementation
 log_test "Generate(Zig, encrypted) → Sign(C) → Verify(Zig)"
-echo "testpass" | $MINIZIGN -G -s "$TEST_DIR/test6.key" -p "$TEST_DIR/test6.pub" >/dev/null 2>&1
+echo "testpass" | $MINIZIGN -G -E -s "$TEST_DIR/test6.key" -p "$TEST_DIR/test6.pub" >/dev/null 2>&1
 printf "testpass\n" | $MINISIGN -S -s "$TEST_DIR/test6.key" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test6.txt.minisig" >/dev/null 2>&1
 if $MINIZIGN -V -p "$TEST_DIR/test6.pub" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test6.txt.minisig" >/dev/null 2>&1; then
     log_pass
@@ -130,7 +130,7 @@ fi
 # Test 7: Verify public key format compatibility
 log_test "Public key format compatibility"
 printf "\n\n" | $MINISIGN -G -p "$TEST_DIR/test7a.pub" -s "$TEST_DIR/test7a.key" >/dev/null 2>&1
-printf "\n" | $MINIZIGN -G -s "$TEST_DIR/test7b.key" -p "$TEST_DIR/test7b.pub" >/dev/null 2>&1
+printf "\n" | $MINIZIGN -G -E -s "$TEST_DIR/test7b.key" -p "$TEST_DIR/test7b.pub" >/dev/null 2>&1
 
 # Both should be able to read each other's public keys
 if [ -f "$TEST_DIR/test7a.pub" ] && [ -f "$TEST_DIR/test7b.pub" ]; then
@@ -168,6 +168,19 @@ if [ "$C_VERIFY" -eq 1 ] && [ "$ZIG_VERIFY" -eq 1 ]; then
     log_pass
 else
     log_fail "Cross-verification failed (C_sig→Zig: $C_VERIFY, Zig_sig→C: $ZIG_VERIFY)"
+fi
+
+# Test 9: Generate, sign, recreate and verify with SLH-DSA
+log_test "SLH-DSA: Generate(Zig, encrypted) → Sign(Zig) → Recreate(Zig) → Verify(Zig)"
+echo "testpass" | $MINIZIGN -G -s "$TEST_DIR/test9.key" -p "$TEST_DIR/test9.pub" >/dev/null 2>&1
+echo "testpass" | $MINIZIGN -S -s "$TEST_DIR/test9.key" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test9.txt.minisig" >/dev/null 2>&1
+echo "testpass" | $MINIZIGN -R -s "$TEST_DIR/test9.key" -p "$TEST_DIR/test9b.pub" >/dev/null 2>&1
+if cmp -s "$TEST_DIR/test9.pub" "$TEST_DIR/test9b.pub" &&
+    $MINIZIGN -V -p "$TEST_DIR/test9.pub" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test9.txt.minisig" >/dev/null 2>&1 &&
+    ! $MINIZIGN -V -p "$TEST_DIR/test9.pub" -m "$0" -o "$TEST_DIR/test9.txt.minisig" >/dev/null 2>&1; then
+    log_pass
+else
+    log_fail "Verification failed"
 fi
 
 # Summary

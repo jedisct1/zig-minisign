@@ -584,17 +584,17 @@ pub const SecretKey = struct {
         };
     }
 
-    pub fn generate(allocator: mem.Allocator, io: std.Io) !SecretKey {
-        // Generate Ed25519 keypair
-        const keypair = Ed25519.KeyPair.generate(io);
+    pub const Algorithm = enum { SlhDsa, Ed25519 };
+
+    pub fn generate(allocator: mem.Allocator, io: std.Io, algorithm: Algorithm) !SecretKey {
+        const sig_alg: [2]u8, const secret_key = switch (algorithm) {
+            .SlhDsa => .{ "SL".*, SlhDsa.KeyPair.generate(io).secret_key.bytes },
+            .Ed25519 => .{ "Ed".*, Ed25519.KeyPair.generate(io).secret_key.bytes },
+        };
 
         // Generate random key ID
         var key_id: [8]u8 = undefined;
         io.random(&key_id);
-
-        // The Ed25519 secret key already contains seed (32) + public key (32) = 64 bytes
-        const secret_key = keypair.secret_key.bytes;
-        const sig_alg = "Ed".*;
 
         var arena = heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -688,21 +688,23 @@ test "sign and verify a file" {
     defer fd.close(testing.io);
     try fd.writeStreamingAll(testing.io, "test");
 
-    var sk = try SecretKey.generate(testing.allocator, testing.io);
-    defer sk.deinit();
-    const pk = sk.getPublicKey();
+    for ([_]SecretKey.Algorithm{ .SlhDsa, .Ed25519 }) |algorithm| {
+        var sk = try SecretKey.generate(testing.allocator, testing.io, algorithm);
+        defer sk.deinit();
+        const pk = sk.getPublicKey();
 
-    for ([_][]const u8{ "", "comment \t" }) |trusted_comment| {
-        var signed = try sk.signFile(testing.allocator, testing.io, fd, true, trusted_comment);
-        defer signed.deinit();
-        try signed.toFile(testing.io, sig_path, "");
+        for ([_][]const u8{ "", "comment \t" }) |trusted_comment| {
+            var signed = try sk.signFile(testing.allocator, testing.io, fd, true, trusted_comment);
+            defer signed.deinit();
+            try signed.toFile(testing.io, sig_path, "");
 
-        var sig = try Signature.fromFile(testing.allocator, sig_path, testing.io);
-        defer sig.deinit();
-        try pk.verifyFile(testing.allocator, testing.io, fd, sig, true);
+            var sig = try Signature.fromFile(testing.allocator, sig_path, testing.io);
+            defer sig.deinit();
+            try pk.verifyFile(testing.allocator, testing.io, fd, sig, true);
 
-        sig.trusted_comment = sig.untrusted_comment;
-        try testing.expectError(error.SignatureVerificationFailed, pk.verifyFile(testing.allocator, testing.io, fd, sig, true));
+            sig.trusted_comment = sig.untrusted_comment;
+            try testing.expectError(error.SignatureVerificationFailed, pk.verifyFile(testing.allocator, testing.io, fd, sig, true));
+        }
     }
 }
 
@@ -714,7 +716,7 @@ test "SSH encoding" {
 }
 
 test "change the password of a key made by minisign" {
-    var sk = try SecretKey.generate(testing.allocator, testing.io);
+    var sk = try SecretKey.generate(testing.allocator, testing.io, .Ed25519);
     defer sk.deinit();
     const secret_key = sk.secret_key;
     sk.checksum = @splat(0);

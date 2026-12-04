@@ -40,6 +40,7 @@ Usage:
     -V, --verify                     Verify
     -S, --sign                       Sign
     -G, --generate                   Generate a new key pair
+    -E, --ed25519                    Generate an Ed25519 key pair (with -G)
     -R, --recreate                   Recreate public key from secret key
     -K, --change-password            Change secret key password
     -C, --convert                    Convert the given public key to SSH format
@@ -58,6 +59,17 @@ minizign -G -s minisign.key -p minisign.pub
 ```
 
 This will prompt for a password to encrypt the secret key. Leave empty for an unencrypted key.
+
+New keys use SLH-DSA-SHA2-128s, a signature scheme designed to resist quantum computers.
+Signatures are larger than with Ed25519, about 10 kB, and can't be verified by `minisign` yet.
+
+If you need compatibility with `minisign`, or an SSH-encoded public key, add `-E` to generate an Ed25519 key pair instead:
+
+```sh
+minizign -G -E -s minisign.key -p minisign.pub
+```
+
+Existing Ed25519 keys and signatures keep working, and you never have to specify the algorithm to sign or verify a file.
 
 ### Signing
 
@@ -109,7 +121,7 @@ minizign -V -P RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3 -m publi
 
 ## SSH-encoded public keys
 
-`minizign` can encode public keys in SSH format, so that they can be uploaded to GitHub:
+`minizign` can encode Ed25519 public keys in SSH format, so that they can be uploaded to GitHub:
 
 ```sh
 minizign -p minisign.pub -C
