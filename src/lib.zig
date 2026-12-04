@@ -34,6 +34,13 @@ fn decodeBase64(dest: []u8, encoded: []const u8) !void {
     try decoder.decode(dest, encoded);
 }
 
+fn hashFile(hasher: anytype, io: Io, fd: File) !void {
+    var buf: [heap.page_size_max]u8 = undefined;
+    var reader = fd.reader(io, &buf);
+    var hashed = reader.interface.hashed(hasher, &.{});
+    _ = try hashed.reader.discardRemaining();
+}
+
 pub const Signature = struct {
     arena: heap.ArenaAllocator,
     untrusted_comment: []u8,
@@ -114,12 +121,7 @@ pub const Signature = struct {
         @memcpy(sig_bin[0..2], &self.signature_algorithm);
         @memcpy(sig_bin[2..10], &self.key_id);
         @memcpy(sig_bin[10..74], &self.signature);
-
-        const Base64Encoder = base64.standard.Encoder;
-        var sig_b64: [Base64Encoder.calcSize(74)]u8 = undefined;
-        _ = Base64Encoder.encode(&sig_b64, &sig_bin);
-        try writer.writeAll(&sig_b64);
-        try writer.writeAll("\n");
+        try writer.print("{b64}\n", .{&sig_bin});
 
         // Write trusted comment
         const trusted_prefix = "trusted comment: ";
@@ -128,10 +130,7 @@ pub const Signature = struct {
         try writer.writeAll("\n");
 
         // Write global signature (base64 encoded)
-        var global_b64: [Base64Encoder.calcSize(64)]u8 = undefined;
-        _ = Base64Encoder.encode(&global_b64, &self.global_signature);
-        try writer.writeAll(&global_b64);
-        try writer.writeAll("\n");
+        try writer.print("{b64}\n", .{&self.global_signature});
 
         try writer.flush();
     }
@@ -250,14 +249,7 @@ pub const PublicKey = struct {
             }
         }
 
-        var read_buf: [heap.page_size_max]u8 = undefined;
-        var reader = fd.reader(io, &read_buf);
-        var buf: [heap.page_size_max]u8 = undefined;
-        while (true) {
-            const read_nb = try reader.interface.readSliceShort(&buf);
-            if (read_nb == 0) break;
-            v.update(buf[0..read_nb]);
-        }
+        try hashFile(&v, io, fd);
         try v.verify(allocator);
     }
 
@@ -348,10 +340,8 @@ pub const Verifier = struct {
             },
         }
 
-        var global = try allocator.alloc(u8, self.sig.signature.len + self.sig.trusted_comment.len);
+        const global = try mem.concat(allocator, u8, &.{ &self.sig.signature, self.sig.trusted_comment });
         defer allocator.free(global);
-        @memcpy(global[0..self.sig.signature.len], self.sig.signature[0..]);
-        @memcpy(global[self.sig.signature.len..], self.sig.trusted_comment);
         try Ed25519.Signature.fromBytes(self.sig.global_signature).verify(global, ed25519_pk);
     }
 };
@@ -491,17 +481,9 @@ pub const SecretKey = struct {
     ) !Signature {
         if (!prehash) return error.LegacySigningNotImplemented;
 
-        var message: [64]u8 = undefined;
         var hasher = Blake2b512.init(.{});
-        var read_buf: [heap.page_size_max]u8 = undefined;
-        var reader = fd.reader(io, &read_buf);
-        var buf: [heap.page_size_max]u8 = undefined;
-        while (true) {
-            const read_nb = try reader.interface.readSliceShort(&buf);
-            if (read_nb == 0) break;
-            hasher.update(buf[0..read_nb]);
-        }
-        hasher.final(&message);
+        try hashFile(&hasher, io, fd);
+        const message = hasher.finalResult();
 
         const ed25519_sk = Ed25519.SecretKey{ .bytes = self.secret_key };
         const keypair = Ed25519.KeyPair{
@@ -511,10 +493,8 @@ pub const SecretKey = struct {
 
         const sig_bytes = try keypair.sign(&message, null);
 
-        const global_data = try allocator.alloc(u8, 64 + trusted_comment.len);
+        const global_data = try mem.concat(allocator, u8, &.{ &sig_bytes.toBytes(), trusted_comment });
         defer allocator.free(global_data);
-        @memcpy(global_data[0..64], &sig_bytes.toBytes());
-        @memcpy(global_data[64..], trusted_comment);
 
         var sig_arena = heap.ArenaAllocator.init(allocator);
         errdefer sig_arena.deinit();
