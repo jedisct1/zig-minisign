@@ -430,13 +430,19 @@ pub const SecretKey = struct {
             .checksum = bin[126..158].*,
         };
 
-        if (!mem.eql(u8, &sk.signature_algorithm, "Ed")) {
+        const is_slh_dsa = mem.eql(u8, &sk.signature_algorithm, "SL");
+        if (!is_slh_dsa and !mem.eql(u8, &sk.signature_algorithm, "Ed")) {
             return error.UnsupportedAlgorithm;
         }
         if (!mem.eql(u8, &sk.checksum_algorithm, "B2")) {
             return error.UnsupportedChecksumAlgorithm;
         }
-        if (!mem.eql(u8, &sk.kdf_algorithm, "\x00\x00") and !mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
+        if (mem.eql(u8, &sk.kdf_algorithm, "\x00\x00")) {
+            // Unencrypted Ed25519 keys made by minisign don't have a checksum
+            if (is_slh_dsa and !crypto.timing_safe.eql([32]u8, computeChecksum(&sk.signature_algorithm, &sk.key_id, &sk.secret_key), sk.checksum)) {
+                return error.InvalidChecksum;
+            }
+        } else if (!mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
             return error.UnsupportedKdfAlgorithm;
         }
 
@@ -515,6 +521,31 @@ pub const SecretKey = struct {
     ) !Signature {
         if (!prehash) return error.LegacySigningNotImplemented;
 
+        if (mem.eql(u8, &self.signature_algorithm, "SL")) {
+            var hasher = Sha256.init(.{});
+            try hashFile(&hasher, io, fd);
+            const message = try mem.concat(allocator, u8, &.{ &hasher.finalResult(), trusted_comment });
+            defer allocator.free(message);
+
+            var noise: [SlhDsa.noise_length]u8 = undefined;
+            io.random(&noise);
+            const keypair = SlhDsa.KeyPair.fromSecretKey(.fromBytes(self.secret_key));
+            const sig = try keypair.signWithContext(message, noise, slh_dsa_context);
+
+            var sig_arena = heap.ArenaAllocator.init(allocator);
+            errdefer sig_arena.deinit();
+
+            return Signature{
+                .untrusted_comment = try sig_arena.allocator().dupe(u8, ""),
+                .signature_algorithm = "SL".*,
+                .key_id = self.key_id,
+                .signature = try sig_arena.allocator().dupe(u8, &sig.bytes),
+                .trusted_comment = try sig_arena.allocator().dupe(u8, trusted_comment),
+                .global_signature = null,
+                .arena = sig_arena, // Keep this last to avoid a leak
+            };
+        }
+
         var hasher = Blake2b512.init(.{});
         try hashFile(&hasher, io, fd);
         const message = hasher.finalResult();
@@ -547,7 +578,7 @@ pub const SecretKey = struct {
     pub fn getPublicKey(self: *const SecretKey) PublicKey {
         const pk_bytes = self.secret_key[32..64];
         return PublicKey{
-            .signature_algorithm = "Ed".*,
+            .signature_algorithm = self.signature_algorithm,
             .key_id = self.key_id,
             .key = pk_bytes.*,
         };

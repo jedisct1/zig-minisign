@@ -19,6 +19,9 @@ const PublicKey = lib.PublicKey;
 const Signature = lib.Signature;
 const SecretKey = lib.SecretKey;
 
+// Protects SLH-DSA keys against hardware glitches while signing
+pub const std_options: std.Options = .{ .side_channels_mitigations = .full };
+
 extern "kernel32" fn GetConsoleMode(hConsoleHandle: std.os.windows.HANDLE, lpMode: *std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
 extern "kernel32" fn SetConsoleMode(hConsoleHandle: std.os.windows.HANDLE, dwMode: std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
 
