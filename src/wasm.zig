@@ -310,14 +310,14 @@ test "publicKeyDecodeFromSsh invalid format" {
     try testing.expectEqual(Result.InvalidEncoding, result);
 }
 
-test "full verification workflow with prehash signature" {
-    const pk_result = publicKeyDecodeFromBase64(test_public_key_base64.ptr, test_public_key_base64.len);
+fn testVerification(comptime public_key: []const u8, comptime signature: []const u8, comptime message: []const u8) !void {
+    const pk_result = publicKeyDecodeFromBase64(public_key.ptr, public_key.len);
     const pk_ptr_int = @intFromEnum(pk_result);
     try testing.expect(pk_ptr_int > 0);
     const pk: *PublicKey = @ptrFromInt(@as(usize, @intCast(pk_ptr_int)));
     defer publicKeyDeinit(pk);
 
-    const sig_result = signatureDecode(test_signature.ptr, test_signature.len);
+    const sig_result = signatureDecode(signature.ptr, signature.len);
     const sig_ptr_int = @intFromEnum(sig_result);
     try testing.expect(sig_ptr_int > 0);
     const sig: *Signature = @ptrFromInt(@as(usize, @intCast(sig_ptr_int)));
@@ -329,10 +329,18 @@ test "full verification workflow with prehash signature" {
     const verifier: *Verifier = @ptrFromInt(@as(usize, @intCast(verifier_ptr_int)));
     defer verifierDeinit(verifier);
 
-    verifierUpdate(verifier, test_message.ptr, test_message.len);
+    verifierUpdate(verifier, message.ptr, message.len);
 
     const verify_result = verifierVerify(verifier);
     try testing.expectEqual(@as(isize, 1), @intFromEnum(verify_result));
+}
+
+test "full verification workflow with prehash signature" {
+    try testVerification(test_public_key_base64, test_signature, test_message);
+}
+
+test "full verification workflow with SLH-DSA signature" {
+    try testVerification("U0wBI0VniavN7yAhIiMkJSYnKCkqKywtLi+ZDOYph5KxKIRqjko6aJVM", @embedFile("testvectors/slh-dsa-sha2-128s.minisig"), "test");
 }
 
 test "verification fails with wrong message" {

@@ -18,6 +18,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const slh_dsa = b.dependency("slh_dsa", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    minizign_module.addImport("slh_dsa", slh_dsa.module("slh_dsa"));
+
     const resolved_target = target.result;
     const is_freestanding = resolved_target.os.tag == .freestanding;
 

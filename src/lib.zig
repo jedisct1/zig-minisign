@@ -14,7 +14,11 @@ const File = Io.File;
 const Blake2b256 = crypto.hash.blake2.Blake2b256;
 const Blake2b512 = crypto.hash.blake2.Blake2b512;
 const Ed25519 = crypto.sign.Ed25519;
+const Sha256 = crypto.hash.sha2.Sha256;
+const SlhDsa = @import("slh_dsa").SlhDsaSha2_128s;
 const Endian = std.builtin.Endian;
+
+const slh_dsa_context = "minisign";
 
 fn isPrintable(s: []const u8) bool {
     const view = unicode.Utf8View.init(s) catch return false;
@@ -46,20 +50,22 @@ pub const Signature = struct {
     untrusted_comment: []u8,
     signature_algorithm: [2]u8,
     key_id: [8]u8,
-    signature: [64]u8,
+    signature: []u8,
     trusted_comment: []u8,
-    global_signature: [64]u8,
+    /// Not used with SLH-DSA, whose signatures already cover the trusted comment.
+    global_signature: ?[64]u8,
 
     pub fn deinit(self: *Signature) void {
         self.arena.deinit();
     }
 
-    pub const Algorithm = enum { Prehash, Legacy };
+    pub const Algorithm = enum { Prehash, Legacy, SlhDsa };
 
     pub fn algorithm(sig: Signature) !Algorithm {
-        const signature_algorithm = sig.signature_algorithm;
-        const prehashed = if (signature_algorithm[0] == 0x45 and signature_algorithm[1] == 0x64) false else if (signature_algorithm[0] == 0x45 and signature_algorithm[1] == 0x44) true else return error.UnsupportedAlgorithm;
-        return if (prehashed) .Prehash else .Legacy;
+        if (mem.eql(u8, &sig.signature_algorithm, "SL")) return .SlhDsa;
+        if (mem.eql(u8, &sig.signature_algorithm, "ED")) return .Prehash;
+        if (mem.eql(u8, &sig.signature_algorithm, "Ed")) return .Legacy;
+        return error.UnsupportedAlgorithm;
     }
 
     pub fn decode(child_allocator: mem.Allocator, lines_str: []const u8) !Signature {
@@ -68,8 +74,14 @@ pub const Signature = struct {
         const allocator = arena.allocator();
         var it = mem.tokenizeScalar(u8, lines_str, '\n');
         const untrusted_comment = try allocator.dupe(u8, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
-        var bin1: [74]u8 = undefined;
-        try decodeBase64(&bin1, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
+        const encoded_signature = mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n");
+        const bin1 = try allocator.alloc(u8, try base64.standard.Decoder.calcSizeForSlice(encoded_signature));
+        try base64.standard.Decoder.decode(bin1, encoded_signature);
+        const is_slh_dsa = mem.startsWith(u8, bin1, "SL");
+        const signature_length: usize = if (is_slh_dsa) SlhDsa.Signature.encoded_length else Ed25519.Signature.encoded_length;
+        if (bin1.len != 10 + signature_length) {
+            return error.InvalidEncoding;
+        }
         const trusted_comment_line = mem.trimEnd(u8, mem.trimStart(u8, it.next() orelse return error.InvalidEncoding, " \t"), "\r");
         if (!mem.startsWith(u8, trusted_comment_line, "trusted comment: ")) {
             return error.InvalidEncoding;
@@ -80,15 +92,17 @@ pub const Signature = struct {
         }
         const trusted_comment = try allocator.dupe(u8, trusted_comment_raw);
         var bin2: [64]u8 = undefined;
-        try decodeBase64(&bin2, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
+        if (!is_slh_dsa) {
+            try decodeBase64(&bin2, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
+        }
         const sig = Signature{
             .arena = arena,
             .untrusted_comment = untrusted_comment,
             .signature_algorithm = bin1[0..2].*,
             .key_id = bin1[2..10].*,
-            .signature = bin1[10..74].*,
+            .signature = bin1[10..],
             .trusted_comment = trusted_comment,
-            .global_signature = bin2,
+            .global_signature = if (is_slh_dsa) null else bin2,
         };
         return sig;
     }
@@ -97,7 +111,7 @@ pub const Signature = struct {
         const fd = try Dir.cwd().openFile(io, path, .{});
         defer fd.close(io);
         var file_reader = fd.reader(io, &.{});
-        const sig_str = try file_reader.interface.allocRemaining(allocator, .limited(4096));
+        const sig_str = try file_reader.interface.allocRemaining(allocator, .limited(32768));
         defer allocator.free(sig_str);
         return Signature.decode(allocator, sig_str);
     }
@@ -117,11 +131,12 @@ pub const Signature = struct {
         try writer.writeAll("\n");
 
         // Write signature (base64 encoded)
-        var sig_bin: [74]u8 = undefined;
+        var sig_buf: [10 + SlhDsa.Signature.encoded_length]u8 = undefined;
+        const sig_bin = sig_buf[0 .. 10 + self.signature.len];
         @memcpy(sig_bin[0..2], &self.signature_algorithm);
         @memcpy(sig_bin[2..10], &self.key_id);
-        @memcpy(sig_bin[10..74], &self.signature);
-        try writer.print("{b64}\n", .{&sig_bin});
+        @memcpy(sig_bin[10..], self.signature);
+        try writer.print("{b64}\n", .{sig_bin});
 
         // Write trusted comment
         const trusted_prefix = "trusted comment: ";
@@ -130,7 +145,9 @@ pub const Signature = struct {
         try writer.writeAll("\n");
 
         // Write global signature (base64 encoded)
-        try writer.print("{b64}\n", .{&self.global_signature});
+        if (self.global_signature) |global_signature| {
+            try writer.print("{b64}\n", .{&global_signature});
+        }
 
         try writer.flush();
     }
@@ -138,7 +155,7 @@ pub const Signature = struct {
 
 pub const PublicKey = struct {
     untrusted_comment: ?[]u8 = null,
-    signature_algorithm: [2]u8 = "Ed".*,
+    signature_algorithm: [2]u8,
     key_id: [8]u8,
     key: [key_length]u8,
 
@@ -153,7 +170,7 @@ pub const PublicKey = struct {
         var bin: [42]u8 = undefined;
         try decodeBase64(&bin, str);
         const signature_algorithm = bin[0..2];
-        if (bin[0] != 0x45 or (bin[1] != 0x64 and bin[1] != 0x44)) {
+        if (!mem.eql(u8, signature_algorithm, "SL") and (bin[0] != 0x45 or (bin[1] != 0x64 and bin[1] != 0x44))) {
             return error.UnsupportedAlgorithm;
         }
         const pk = PublicKey{
@@ -168,7 +185,7 @@ pub const PublicKey = struct {
         var lines_it = mem.tokenizeScalar(u8, lines, '\n');
         var i: usize = 0;
         while (lines_it.next()) |line| {
-            var pk = PublicKey{ .key_id = @splat(0), .key = undefined };
+            var pk = PublicKey{ .signature_algorithm = "Ed".*, .key_id = @splat(0), .key = undefined };
 
             var it = mem.tokenizeScalar(u8, line, ' ');
             const header = it.next() orelse return error.InvalidEncoding;
@@ -228,14 +245,20 @@ pub const PublicKey = struct {
             return error.KeyIdMismatch;
         }
 
-        const ed25519_pk = try Ed25519.PublicKey.fromBytes(self.key);
+        const algorithm = try sig.algorithm();
+        if (mem.eql(u8, &self.signature_algorithm, "SL") != (algorithm == .SlhDsa)) {
+            return error.UnsupportedAlgorithm;
+        }
+
+        const ed25519_pk = if (algorithm == .SlhDsa) null else try Ed25519.PublicKey.fromBytes(self.key);
 
         return Verifier{
             .pk = self,
             .sig = sig,
-            .format = switch (try sig.algorithm()) {
+            .format = switch (algorithm) {
                 .Prehash => .{ .Prehash = Blake2b512.init(.{}) },
-                .Legacy => .{ .Legacy = try Ed25519.Signature.fromBytes(sig.signature).verifier(ed25519_pk) },
+                .Legacy => .{ .Legacy = try Ed25519.Signature.fromBytes(sig.signature[0..64].*).verifier(ed25519_pk.?) },
+                .SlhDsa => .{ .SlhDsa = Sha256.init(.{}) },
             },
         };
     }
@@ -244,7 +267,7 @@ pub const PublicKey = struct {
         var v = try self.verifier(&sig);
 
         if (prehash) |want_prehashed| {
-            if (want_prehashed and v.format != .Prehash) {
+            if (want_prehashed and v.format == .Legacy) {
                 return error.SignatureVerificationFailed;
             }
         }
@@ -260,13 +283,15 @@ pub const PublicKey = struct {
         return key_type.len + 1 + encoded_key_len + 1 + key_id_prefix.len + 16 + 1;
     }
 
-    pub fn getSshKey(pk: PublicKey) [getSshKeyLength()]u8 {
+    pub fn getSshKey(pk: PublicKey) ![getSshKeyLength()]u8 {
         var ssh_key: [PublicKey.getSshKeyLength()]u8 = undefined;
-        pk.encodeToSsh(&ssh_key);
+        try pk.encodeToSsh(&ssh_key);
         return ssh_key;
     }
 
-    pub fn encodeToSsh(pk: PublicKey, buffer: *[getSshKeyLength()]u8) void {
+    pub fn encodeToSsh(pk: PublicKey, buffer: *[getSshKeyLength()]u8) !void {
+        if (mem.eql(u8, &pk.signature_algorithm, "SL")) return error.UnsupportedAlgorithm;
+
         var ssh_key: [4 + key_type.len + 4 + key_length]u8 = undefined;
         mem.writeInt(u32, ssh_key[0..4], key_type.len, Endian.big);
         @memcpy(ssh_key[4..][0..key_type.len], key_type);
@@ -316,33 +341,42 @@ pub const Verifier = struct {
     format: union(enum) {
         Prehash: Blake2b512,
         Legacy: Ed25519.Verifier,
+        SlhDsa: Sha256,
     },
 
     pub fn update(self: *Verifier, bytes: []const u8) void {
         switch (self.format) {
             .Prehash => |*prehash| prehash.update(bytes),
             .Legacy => |*legacy| legacy.update(bytes),
+            .SlhDsa => |*sha256| sha256.update(bytes),
         }
     }
 
     pub fn verify(self: *Verifier, allocator: std.mem.Allocator) !void {
-        const ed25519_pk = try Ed25519.PublicKey.fromBytes(self.pk.key);
         switch (self.format) {
             .Prehash => |*prehash| {
                 var digest: [64]u8 = undefined;
 
                 prehash.final(&digest);
 
-                try Ed25519.Signature.fromBytes(self.sig.signature).verify(&digest, ed25519_pk);
+                try Ed25519.Signature.fromBytes(self.sig.signature[0..64].*).verify(&digest, try .fromBytes(self.pk.key));
             },
             .Legacy => |*legacy| {
                 try legacy.verify();
             },
+            .SlhDsa => |*sha256| {
+                const message = try mem.concat(allocator, u8, &.{ &sha256.finalResult(), self.sig.trusted_comment });
+                defer allocator.free(message);
+
+                const slh_dsa_sig = SlhDsa.Signature.fromBytes(self.sig.signature[0..SlhDsa.Signature.encoded_length].*);
+                return slh_dsa_sig.verifyWithContext(message, .fromBytes(self.pk.key), slh_dsa_context);
+            },
         }
 
-        const global = try mem.concat(allocator, u8, &.{ &self.sig.signature, self.sig.trusted_comment });
+        const global_signature = self.sig.global_signature orelse return error.SignatureVerificationFailed;
+        const global = try mem.concat(allocator, u8, &.{ self.sig.signature, self.sig.trusted_comment });
         defer allocator.free(global);
-        try Ed25519.Signature.fromBytes(self.sig.global_signature).verify(global, ed25519_pk);
+        try Ed25519.Signature.fromBytes(global_signature).verify(global, try .fromBytes(self.pk.key));
     }
 };
 
@@ -503,7 +537,7 @@ pub const SecretKey = struct {
             .untrusted_comment = try sig_arena.allocator().dupe(u8, ""),
             .signature_algorithm = "ED".*,
             .key_id = self.key_id,
-            .signature = sig_bytes.toBytes(),
+            .signature = try sig_arena.allocator().dupe(u8, &sig_bytes.toBytes()),
             .trusted_comment = try sig_arena.allocator().dupe(u8, trusted_comment),
             .global_signature = (try keypair.sign(global_data, null)).toBytes(),
             .arena = sig_arena, // Keep this last to avoid a leak
@@ -643,7 +677,7 @@ test "sign and verify a file" {
 
 test "SSH encoding" {
     const pk = PublicKey{ .signature_algorithm = "Ed".*, .key_id = .{ 1, 2, 3, 4, 5, 6, 7, 0 }, .key = @splat(1) };
-    const ssh_key = pk.getSshKey();
+    const ssh_key = try pk.getSshKey();
     var pks: [2]PublicKey = undefined;
     try testing.expectEqualSlices(PublicKey, &.{ pk, pk }, try PublicKey.decode(&pks, &(ssh_key ++ ssh_key)));
 }
@@ -659,4 +693,17 @@ test "change the password of a key made by minisign" {
         try sk.decrypt(testing.allocator, password);
         try testing.expectEqual(secret_key, sk.secret_key);
     }
+}
+
+test "the algorithms of the key and the signature must match" {
+    var sig = try Signature.decode(testing.allocator, @embedFile("testvectors/slh-dsa-sha2-128s.minisig"));
+    defer sig.deinit();
+    var pk = try PublicKey.decodeFromBase64("U0wBI0VniavN7yAhIiMkJSYnKCkqKywtLi+ZDOYph5KxKIRqjko6aJVM");
+    try testing.expectError(error.UnsupportedAlgorithm, pk.getSshKey());
+
+    sig.signature_algorithm = "ED".*;
+    try testing.expectError(error.UnsupportedAlgorithm, pk.verifier(&sig));
+    sig.signature_algorithm = "SL".*;
+    pk.signature_algorithm = "Ed".*;
+    try testing.expectError(error.UnsupportedAlgorithm, pk.verifier(&sig));
 }

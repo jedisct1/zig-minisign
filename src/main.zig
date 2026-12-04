@@ -562,7 +562,11 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     } else try PublicKey.fromFile(gpa_allocator, &pks_buf, pk_path.?, io);
 
     if (res.args.convert != 0) {
-        const ssh_key = pks[0].getSshKey();
+        const ssh_key = pks[0].getSshKey() catch {
+            var stderr_writer = File.stderr().writer(io, &.{});
+            stderr_writer.interface.writeAll("Error: Only Ed25519 public keys can be converted to SSH format\n") catch {};
+            process.exit(1);
+        };
         const fd = File.stdout();
         try fd.writeStreamingAll(io, &ssh_key);
         return;

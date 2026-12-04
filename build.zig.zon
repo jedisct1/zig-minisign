@@ -16,5 +16,9 @@
             .hash = "clap-0.12.0-oBajB2npAQA1NBv-WsHcHjCiIFFuo5cP4uXaferyf5V2",
             .lazy = true,
         },
+        .slh_dsa = .{
+            .url = "git+https://github.com/jedisct1/zig-slh-dsa?ref=0.1.1#10963dc0273fb5a806825115bb72a1f35a36540d",
+            .hash = "slh_dsa-0.1.1-Wu8MCsTTAAB8mEmleLuISY5naYl8jBFtJj050LZjnkbF",
+        },
     },
 }
