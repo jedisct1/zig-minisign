@@ -114,7 +114,7 @@ fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) !
         false;
 
     // POSIX terminal state
-    var original_termios: std.posix.termios = undefined;
+    var original_termios: if (has_termios) std.posix.termios else void = undefined;
     // Windows console state
     var original_console_mode: if (is_windows) std.os.windows.DWORD else void = undefined;
 
