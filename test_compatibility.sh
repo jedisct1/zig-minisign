@@ -183,6 +183,23 @@ else
     log_fail "Verification failed"
 fi
 
+log_test "Default file names: Ed25519 and SLH-DSA keys side by side"
+export MINISIGN_CONFIG_DIR="$TEST_DIR/config"
+if {
+    echo | $MINIZIGN -G -E &&
+    $MINIZIGN -S -m "$TEST_DIR/test.txt" &&
+    echo | $MINIZIGN -G &&
+    $MINIZIGN -S -m "$TEST_DIR/test.txt" &&
+    rm "$TEST_DIR/test.txt.minisig" &&
+    $MINIZIGN -S -E -m "$TEST_DIR/test.txt" &&
+    $MINIZIGN -V -p "$MINISIGN_CONFIG_DIR/minisign.pub" -m "$TEST_DIR/test.txt" &&
+    $MINIZIGN -V -p "$MINISIGN_CONFIG_DIR/minisign2.pub" -m "$TEST_DIR/test.txt"
+} >/dev/null 2>&1; then
+    log_pass
+else
+    log_fail "Keys or signatures were not found, or got overwritten"
+fi
+
 # Summary
 echo ""
 echo "=== Test Summary ==="

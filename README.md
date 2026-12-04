@@ -40,7 +40,7 @@ Usage:
     -V, --verify                     Verify
     -S, --sign                       Sign
     -G, --generate                   Generate a new key pair
-    -E, --ed25519                    Generate an Ed25519 key pair (with -G)
+    -E, --ed25519                    Use Ed25519 instead of SLH-DSA (with -G, -S, -R or -K)
     -R, --recreate                   Recreate public key from secret key
     -K, --change-password            Change secret key password
     -C, --convert                    Convert the given public key to SSH format
@@ -55,7 +55,7 @@ Usage:
 Generate a new key pair:
 
 ```sh
-minizign -G -s minisign.key -p minisign.pub
+minizign -G -s minisign2.key -p minisign2.pub
 ```
 
 This will prompt for a password to encrypt the secret key. Leave empty for an unencrypted key.
@@ -70,20 +70,39 @@ minizign -G -E -s minisign.key -p minisign.pub
 
 Existing Ed25519 keys and signatures keep working, and you never have to specify the algorithm to sign or verify a file.
 
+Both kinds of keys can be used side by side, since their default file names are different:
+
+```text
++-------------------+---------------+---------------+-------------------+
+| Algorithm         | Secret key    | Public key    | Signature         |
++-------------------+---------------+---------------+-------------------+
+| SLH-DSA-SHA2-128s | minisign2.key | minisign2.pub | file.txt.minisig2 |
+| Ed25519           | minisign.key  | minisign.pub  | file.txt.minisig  |
++-------------------+---------------+---------------+-------------------+
+```
+
+Without `-s`, `minisign2.key` is used if it exists, and `minisign.key` otherwise.
+Add `-E` to use `minisign.key` even if you have both, for example to sign a file with each of them:
+
+```sh
+minizign -S -m file.txt
+minizign -S -E -m file.txt
+```
+
 ### Signing
 
 Sign a file:
 
 ```sh
-minizign -S -s minisign.key -m file.txt
+minizign -S -s minisign2.key -m file.txt
 ```
 
-This creates `file.txt.minisig`. You can specify a custom output path with `-o`.
+This creates `file.txt.minisig2`, or `file.txt.minisig` with an Ed25519 key. You can specify a custom output path with `-o`.
 
 Sign multiple files at once:
 
 ```sh
-minizign -S -s minisign.key -m file1.txt -m file2.txt -m file3.txt
+minizign -S -s minisign2.key -m file1.txt -m file2.txt -m file3.txt
 ```
 
 ### Recreate Public Key
@@ -91,7 +110,7 @@ minizign -S -s minisign.key -m file1.txt -m file2.txt -m file3.txt
 If you lose your public key file, you can recreate it from the secret key:
 
 ```sh
-minizign -R -s minisign.key -p minisign.pub
+minizign -R -s minisign2.key -p minisign2.pub
 ```
 
 ### Change Password
@@ -99,14 +118,14 @@ minizign -R -s minisign.key -p minisign.pub
 Change the password on an existing secret key:
 
 ```sh
-minizign -K -s minisign.key
+minizign -K -s minisign2.key
 ```
 
 This prompts for the current password (if encrypted), then asks for a new password with confirmation. Leave the new password empty to remove encryption.
 
 ### Verification
 
-Verify `public-resolvers.md` using `public-resolvers.md.minisig` and the public key file `minisign.pub`:
+Verify `public-resolvers.md` using `public-resolvers.md.minisig` and the Ed25519 public key file `minisign.pub`:
 
 ```sh
 minizign -V -p minisign.pub -m public-resolvers.md
@@ -116,6 +135,13 @@ Verify `public-resolvers.md` by directly providing the public key on the command
 
 ```sh
 minizign -V -P RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3 -m public-resolvers.md
+```
+
+A public key file can contain several keys of the same type, and a signature made with any of them is accepted:
+
+```sh
+cat alice.pub bob.pub > keys.pub
+minizign -V -p keys.pub -m file.txt
 ```
 
 ## SSH-encoded public keys

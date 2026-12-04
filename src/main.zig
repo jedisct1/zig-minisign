@@ -27,11 +27,11 @@ extern "kernel32" fn SetConsoleMode(hConsoleHandle: std.os.windows.HANDLE, dwMod
 
 fn verify(allocator: mem.Allocator, io: Io, pks: []const PublicKey, path: []const u8, sig: Signature, prehash: ?bool) !void {
     var all_key_id_mismatch = pks.len > 0;
+    const fd = try Dir.cwd().openFile(io, path, .{});
+    defer fd.close(io);
     var i: usize = pks.len;
     while (i > 0) {
         i -= 1;
-        const fd = try Dir.cwd().openFile(io, path, .{});
-        defer fd.close(io);
         if (pks[i].verifyFile(allocator, io, fd, sig, prehash)) |_| {
             return;
         } else |err| {
@@ -61,15 +61,25 @@ fn generate(allocator: mem.Allocator, io: Io, algorithm: SecretKey.Algorithm, sk
     try pk.toFile(io, pk_path);
 }
 
-fn changePassword(allocator: mem.Allocator, io: Io, sk_path: []const u8) !void {
-    var sk = try SecretKey.fromFile(allocator, sk_path, io);
-    defer sk.deinit();
+fn loadSecretKey(allocator: mem.Allocator, io: Io, path: []const u8, prompt: []const u8) !SecretKey {
+    var sk = SecretKey.fromFile(allocator, path, io) catch |err| {
+        if (err != error.FileNotFound) return err;
+        print(io, .stderr(), "Error: No secret key at {s}\n", .{path}) catch {};
+        process.exit(1);
+    };
+    errdefer sk.deinit();
 
     if (mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
-        const old_password = try getPasswordWithPrompt(allocator, io, "Current password: ");
-        defer allocator.free(old_password);
-        try sk.decrypt(allocator, old_password);
+        const password = try getPasswordWithPrompt(allocator, io, prompt);
+        defer allocator.free(password);
+        try sk.decrypt(allocator, password);
     }
+    return sk;
+}
+
+fn changePassword(allocator: mem.Allocator, io: Io, sk_path: []const u8) !void {
+    var sk = try loadSecretKey(allocator, io, sk_path, "Current password: ");
+    defer sk.deinit();
 
     const new_password = try getPasswordWithPrompt(allocator, io, "New password (empty for unencrypted): ");
     defer allocator.free(new_password);
@@ -173,8 +183,8 @@ fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) !
         raw.iflag.IXON = false;
 
         // Set minimum characters to read and timeout
-        raw.cc[@intFromEnum(std.posix.V.MIN)] = 1; // Read at least 1 character
-        raw.cc[@intFromEnum(std.posix.V.TIME)] = 0; // No timeout
+        raw.cc[@backingInt(std.posix.V.MIN)] = 1; // Read at least 1 character
+        raw.cc[@backingInt(std.posix.V.TIME)] = 0; // No timeout
 
         try std.posix.tcsetattr(input_file.handle, .FLUSH, raw);
         original_mode = termios;
@@ -240,7 +250,7 @@ const params = clap.parseParamsComptime(
     \\ -V, --verify                     Verify
     \\ -S, --sign                       Sign
     \\ -G, --generate                   Generate a new key pair
-    \\ -E, --ed25519                    Generate an Ed25519 key pair (with -G)
+    \\ -E, --ed25519                    Use Ed25519 instead of SLH-DSA (with -G, -S, -R or -K)
     \\ -R, --recreate                   Recreate public key from secret key
     \\ -K, --change-password            Change secret key password
     \\ -C, --convert                    Convert the given public key to SSH format
@@ -258,78 +268,62 @@ fn usage(io: Io) noreturn {
     process.exit(1);
 }
 
-fn getAppDataDir(allocator: mem.Allocator, environ: process.Environ, appname: []const u8) !?[]u8 {
-    const builtin = @import("builtin");
-    const native_os = builtin.os.tag;
-
-    if (native_os == .windows) {
-        if (environ.getAlloc(allocator, "APPDATA")) |appdata| {
-            defer allocator.free(appdata);
-            return try fmt.allocPrint(allocator, "{s}{c}{s}", .{ appdata, Dir.path.sep, appname });
-        } else |_| {}
-    } else if (native_os == .macos) {
-        if (environ.getAlloc(allocator, "HOME")) |home| {
-            defer allocator.free(home);
-            return try fmt.allocPrint(allocator, "{s}/Library/Application Support/{s}", .{ home, appname });
-        } else |_| {}
-    } else {
-        // Linux/BSD: Use XDG_DATA_HOME or fallback to ~/.local/share
-        if (environ.getAlloc(allocator, "XDG_DATA_HOME")) |data_home| {
-            defer allocator.free(data_home);
-            return try fmt.allocPrint(allocator, "{s}{c}{s}", .{ data_home, Dir.path.sep, appname });
-        } else |_| {}
-        if (environ.getAlloc(allocator, "HOME")) |home| {
-            defer allocator.free(home);
-            return try fmt.allocPrint(allocator, "{s}/.local/share/{s}", .{ home, appname });
-        } else |_| {}
+fn getAppDataDir(arena: mem.Allocator, environ: *const process.Environ.Map, appname: []const u8) !?[]const u8 {
+    switch (@import("builtin").os.tag) {
+        .wasi => {},
+        .windows => if (environ.get("APPDATA")) |appdata| return try Dir.path.join(arena, &.{ appdata, appname }),
+        .macos => if (environ.get("HOME")) |home| return try Dir.path.join(arena, &.{ home, "Library/Application Support", appname }),
+        else => {
+            if (environ.get("XDG_DATA_HOME")) |data_home| return try Dir.path.join(arena, &.{ data_home, appname });
+            if (environ.get("HOME")) |home| return try Dir.path.join(arena, &.{ home, ".local/share", appname });
+        },
     }
     return null;
 }
 
-fn getDefaultSecretKeyPath(allocator: mem.Allocator, io: Io, environ: process.Environ) !?[]u8 {
-    const builtin = @import("builtin");
+fn exists(io: Io, path: []const u8) bool {
+    Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
 
-    // First check MINISIGN_CONFIG_DIR environment variable
-    if (environ.getAlloc(allocator, "MINISIGN_CONFIG_DIR")) |config_dir| {
-        defer allocator.free(config_dir);
-        const path = try fmt.allocPrint(allocator, "{s}{c}minisign.key", .{ config_dir, Dir.path.sep });
-        return path;
-    } else |_| {}
+fn getSecretKeyName(algorithm: SecretKey.Algorithm) []const u8 {
+    return switch (algorithm) {
+        .SlhDsa => "minisign2.key",
+        .Ed25519 => "minisign.key",
+    };
+}
 
-    // Try $HOME/.minisign/minisign.key
-    if (environ.getAlloc(allocator, "HOME")) |home| {
-        defer allocator.free(home);
-        const path = try fmt.allocPrint(allocator, "{s}{c}.minisign{c}minisign.key", .{ home, Dir.path.sep, Dir.path.sep });
-        // Check if file exists, if not continue to next option
-        Dir.cwd().access(io, path, .{}) catch {
-            allocator.free(path);
-            // File doesn't exist, try app data dir (not available on WASI)
-            if (builtin.os.tag != .wasi) {
-                if (try getAppDataDir(allocator, environ, "minisign")) |app_dir| {
-                    defer allocator.free(app_dir);
-                    const app_path = try fmt.allocPrint(allocator, "{s}{c}minisign.key", .{ app_dir, Dir.path.sep });
-                    return app_path;
-                }
-            }
-            return null;
-        };
-        return path;
-    } else |_| {}
-
-    // Try app data directory (not available on WASI)
-    if (builtin.os.tag != .wasi) {
-        if (try getAppDataDir(allocator, environ, "minisign")) |app_dir| {
-            defer allocator.free(app_dir);
-            const path = try fmt.allocPrint(allocator, "{s}{c}minisign.key", .{ app_dir, Dir.path.sep });
-            return path;
+fn getDefaultKeyDir(arena: mem.Allocator, io: Io, environ: *const process.Environ.Map) !?[]const u8 {
+    if (environ.get("MINISIGN_CONFIG_DIR")) |dir| return dir;
+    if (environ.get("HOME")) |home| {
+        const dir = try Dir.path.join(arena, &.{ home, ".minisign" });
+        for (std.enums.values(SecretKey.Algorithm)) |algorithm| {
+            if (exists(io, try Dir.path.join(arena, &.{ dir, getSecretKeyName(algorithm) }))) return dir;
         }
     }
-
-    // No default available
-    return null;
+    return getAppDataDir(arena, environ, "minisign");
 }
 
-fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: process.Environ) !void {
+/// Uses the SLH-DSA key if there is one, unless you ask for a specific algorithm.
+fn getDefaultSecretKeyPath(arena: mem.Allocator, io: Io, environ: *const process.Environ.Map, wanted_algorithm: ?SecretKey.Algorithm) !?[]const u8 {
+    const dir = try getDefaultKeyDir(arena, io, environ) orelse return null;
+    const path = try Dir.path.join(arena, &.{ dir, getSecretKeyName(wanted_algorithm orelse .SlhDsa) });
+    if (wanted_algorithm != null or exists(io, path)) return path;
+    return try Dir.path.join(arena, &.{ dir, getSecretKeyName(.Ed25519) });
+}
+
+fn getDefaultPublicKeyPath(allocator: mem.Allocator, sk_path: []const u8) ![]u8 {
+    return fmt.allocPrint(allocator, "{s}.pub", .{mem.cutSuffix(u8, sk_path, ".key") orelse sk_path});
+}
+
+fn getDefaultSignaturePath(allocator: mem.Allocator, path: []const u8, pk: PublicKey) ![]u8 {
+    const extension = if (pk.isSlhDsa()) "minisig2" else "minisig";
+    return fmt.allocPrint(allocator, "{s}.{s}", .{ path, extension });
+}
+
+pub fn main(init: process.Init) !void {
+    const gpa_allocator = init.gpa;
+    const io = init.io;
 
     // Verify that the system CSPRNG is properly seeded
     var dummy_byte: [1]u8 = undefined;
@@ -341,7 +335,7 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     var res = clap.parse(clap.Help, &params, .{
         .PATH = clap.parsers.string,
         .STRING = clap.parsers.string,
-    }, args, .{
+    }, init.minimal.args, .{
         .allocator = gpa_allocator,
     }) catch |err| {
         print(io, .stderr(), "Error parsing arguments: {s}\n", .{@errorName(err)}) catch {};
@@ -366,15 +360,8 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     const recreate_mode = res.args.recreate != 0;
     const change_password_mode = @field(res.args, "change-password") != 0;
 
-    // Determine secret key path (from arg or default)
-    const default_sk_path = try getDefaultSecretKeyPath(gpa_allocator, io, environ);
-    defer if (default_sk_path) |path| gpa_allocator.free(path);
-    const sk_path = sk_path_arg orelse default_sk_path;
-
-    if (res.args.ed25519 != 0 and !generate_mode) {
-        print(io, .stderr(), "Error: -E can only be used with -G, to generate a new key pair\n", .{}) catch {};
-        usage(io);
-    }
+    const algorithm: ?SecretKey.Algorithm = if (res.args.ed25519 != 0) .Ed25519 else if (generate_mode) .SlhDsa else null;
+    const sk_path = sk_path_arg orelse try getDefaultSecretKeyPath(init.arena.allocator(), io, init.environ_map, algorithm);
 
     // Handle key generation mode
     if (generate_mode) {
@@ -386,12 +373,10 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        const public_key_path = if (pk_path) |path| path else blk: {
-            break :blk try fmt.allocPrint(arena.allocator(), "{s}.pub", .{sk_path.?});
-        };
+        const public_key_path = pk_path orelse try getDefaultPublicKeyPath(arena.allocator(), sk_path.?);
 
-        const sk_exists = if (Dir.cwd().access(io, sk_path.?, .{})) true else |_| false;
-        const pk_exists = if (Dir.cwd().access(io, public_key_path, .{})) true else |_| false;
+        const sk_exists = exists(io, sk_path.?);
+        const pk_exists = exists(io, public_key_path);
 
         if (sk_exists or pk_exists) {
             if (sk_exists and pk_exists) {
@@ -409,13 +394,21 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
 
         const pwd = if (password.len > 0) password else null;
 
-        const algorithm: SecretKey.Algorithm = if (res.args.ed25519 != 0) .Ed25519 else .SlhDsa;
-        try generate(arena.allocator(), io, algorithm, sk_path.?, public_key_path, pwd);
+        if (sk_path_arg == null) {
+            const dir = try Dir.cwd().createDirPathOpen(io, Dir.path.dirname(sk_path.?) orelse ".", .{});
+            dir.close(io);
+        }
+        try generate(arena.allocator(), io, algorithm.?, sk_path.?, public_key_path, pwd);
 
         if (quiet == 0) {
             try print(io, .stdout(), "Secret key written to {s}\nPublic key written to {s}\n", .{ sk_path.?, public_key_path });
         }
         return;
+    }
+
+    if (res.args.ed25519 != 0 and (sk_path_arg != null or !(sign_mode or recreate_mode or change_password_mode))) {
+        print(io, .stderr(), "Error: -E can only be used with -G, or with -S, -R and -K to use your default Ed25519 key instead of -s\n", .{}) catch {};
+        usage(io);
     }
 
     if (recreate_mode) {
@@ -427,24 +420,15 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        const public_key_path = if (pk_path) |path| path else blk: {
-            break :blk try fmt.allocPrint(arena.allocator(), "{s}.pub", .{sk_path.?});
-        };
+        const public_key_path = pk_path orelse try getDefaultPublicKeyPath(arena.allocator(), sk_path.?);
 
-        const pk_exists = if (Dir.cwd().access(io, public_key_path, .{})) true else |_| false;
-        if (pk_exists) {
+        if (exists(io, public_key_path)) {
             try print(io, .stderr(), "Warning: Public key file already exists: {s}\n", .{public_key_path});
             try confirmOverwrite(arena.allocator(), io);
         }
 
-        var sk = try SecretKey.fromFile(arena.allocator(), sk_path.?, io);
+        var sk = try loadSecretKey(arena.allocator(), io, sk_path.?, "Password: ");
         defer sk.deinit();
-
-        if (mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
-            const password = try getPasswordWithPrompt(arena.allocator(), io, "Password: ");
-            defer arena.allocator().free(password);
-            try sk.decrypt(arena.allocator(), password);
-        }
 
         try sk.getPublicKey().toFile(io, public_key_path);
 
@@ -490,8 +474,8 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
             print(io, .stderr(), "Error: Cannot use -o with multiple input files\n", .{}) catch {};
             usage(io);
         }
-        const untrusted_comment = if (@field(res.args, "untrusted-comment")) |uc| uc else "signature from minizign secret key";
-        if (mem.findAny(u8, untrusted_comment, "\r\n") != null) {
+        const untrusted_comment_arg = @field(res.args, "untrusted-comment");
+        if (mem.findAny(u8, untrusted_comment_arg orelse "", "\r\n") != null) {
             print(io, .stderr(), "Error: The untrusted comment (-c) must be a single line\n", .{}) catch {};
             process.exit(1);
         }
@@ -499,15 +483,12 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        var sk = try SecretKey.fromFile(arena.allocator(), sk_path.?, io);
+        var sk = try loadSecretKey(arena.allocator(), io, sk_path.?, "Password: ");
         defer sk.deinit();
 
-        if (mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
-            const password = try getPasswordWithPrompt(arena.allocator(), io, "Password: ");
-            defer arena.allocator().free(password);
-            try sk.decrypt(arena.allocator(), password);
-        }
-
+        const pk = sk.getPublicKey();
+        const untrusted_comment = untrusted_comment_arg orelse
+            if (pk.isSlhDsa()) "signature from minisign2 secret key" else "signature from minizign secret key";
         const trusted_comment = if (@field(res.args, "trusted-comment")) |tc| tc else blk: {
             const now = Io.Clock.Timestamp.now(io, .real);
             const timestamp = now.raw.toSeconds();
@@ -515,9 +496,7 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         };
 
         for (input_path) |file_path| {
-            const sig_path = if (output_path) |path| path else blk: {
-                break :blk try fmt.allocPrint(arena.allocator(), "{s}.minisig", .{file_path});
-            };
+            const sig_path = output_path orelse try getDefaultSignaturePath(arena.allocator(), file_path, pk);
 
             const fd = try Dir.cwd().openFile(io, file_path, .{});
             defer fd.close(io);
@@ -540,19 +519,24 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     if (pk_path == null and pk_b64 == null) {
         usage(io);
     }
-    var pks_buf: [64]PublicKey = undefined;
+    var pks_buf: [128]PublicKey = undefined;
     const pks = if (pk_b64) |b64| blk: {
         pks_buf[0] = try PublicKey.decodeFromBase64(b64);
         break :blk pks_buf[0..1];
-    } else try PublicKey.fromFile(gpa_allocator, &pks_buf, pk_path.?, io);
+    } else PublicKey.fromFile(gpa_allocator, &pks_buf, pk_path.?, io) catch |err| {
+        if (err != error.MixedAlgorithms) return err;
+        print(io, .stderr(), "Error: {s} has both Ed25519 and SLH-DSA keys, put them in separate files\n", .{pk_path.?}) catch {};
+        process.exit(1);
+    };
 
     if (res.args.convert != 0) {
-        const ssh_key = pks[0].getSshKey() catch {
-            print(io, .stderr(), "Error: Only Ed25519 public keys can be converted to SSH format\n", .{}) catch {};
-            process.exit(1);
-        };
-        const fd = File.stdout();
-        try fd.writeStreamingAll(io, &ssh_key);
+        for (pks) |pk| {
+            const ssh_key = pk.getSshKey() catch {
+                print(io, .stderr(), "Error: Only Ed25519 public keys can be converted to SSH format\n", .{}) catch {};
+                process.exit(1);
+            };
+            try File.stdout().writeStreamingAll(io, &ssh_key);
+        }
         return;
     }
 
@@ -567,13 +551,13 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     const verify_input_path = input_path[0];
     var arena = heap.ArenaAllocator.init(gpa_allocator);
     defer arena.deinit();
-    const sig_path = if (output_path) |path| path else try fmt.allocPrint(arena.allocator(), "{s}.minisig", .{verify_input_path});
+    const sig_path = output_path orelse try getDefaultSignaturePath(arena.allocator(), verify_input_path, pks[0]);
     const sig = Signature.fromFile(arena.allocator(), sig_path, io) catch |err| {
         if (quiet == 0) {
             if (err == error.UnprintableCharacters) {
                 print(io, .stderr(), "Signature file contains unprintable characters\n", .{}) catch {};
             } else {
-                print(io, .stderr(), "Error reading signature file: {}\n", .{err}) catch {};
+                print(io, .stderr(), "Error reading signature file {s}: {}\n", .{ sig_path, err }) catch {};
             }
         }
         process.exit(1);
@@ -613,8 +597,4 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         }
         process.exit(1);
     }
-}
-
-pub fn main(init: process.Init) !void {
-    try doit(init.gpa, init.io, init.minimal.args, init.minimal.environ);
 }

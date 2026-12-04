@@ -148,6 +148,10 @@ pub const PublicKey = struct {
     const key_type = "ssh-ed25519";
     const key_id_prefix = "minisign key ";
 
+    pub fn isSlhDsa(self: PublicKey) bool {
+        return mem.eql(u8, &self.signature_algorithm, "SL");
+    }
+
     pub fn decodeFromBase64(str: []const u8) !PublicKey {
         if (str.len != 56) {
             return error.InvalidEncoding;
@@ -167,10 +171,10 @@ pub const PublicKey = struct {
     }
 
     pub fn decodeFromSsh(pks: []PublicKey, lines: []const u8) ![]PublicKey {
-        if (pks.len == 0) return error.NoSpaceLeft;
         var lines_it = mem.tokenizeAny(u8, lines, "\r\n");
         var i: usize = 0;
-        while (lines_it.next()) |line| {
+        while (lines_it.next()) |line| : (i += 1) {
+            if (i == pks.len) return error.NoSpaceLeft;
             var pk = PublicKey{ .signature_algorithm = "Ed".*, .key_id = @splat(0), .key = undefined };
 
             var it = mem.tokenizeScalar(u8, line, ' ');
@@ -195,8 +199,6 @@ pub const PublicKey = struct {
                 mem.writeInt(u64, &pk.key_id, try fmt.parseInt(u64, rest[key_id_prefix.len..], 16), Endian.little);
             }
             pks[i] = pk;
-            i += 1;
-            if (i == pks.len) break;
         }
         if (i == 0) {
             return error.InvalidEncoding;
@@ -205,15 +207,18 @@ pub const PublicKey = struct {
     }
 
     pub fn decode(pks: []PublicKey, lines_str: []const u8) ![]PublicKey {
-        if (pks.len == 0) return error.NoSpaceLeft;
-        if (decodeFromSsh(pks, lines_str)) |pks_| return pks_ else |_| {}
+        if (mem.startsWith(u8, mem.trimStart(u8, lines_str, "\r\n "), key_type ++ " ")) return decodeFromSsh(pks, lines_str);
 
-        var it = mem.tokenizeScalar(u8, lines_str, '\n');
-        _ = it.next() orelse return error.InvalidEncoding;
-        const encoded_key = mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n");
-        const pk = try decodeFromBase64(encoded_key);
-        pks[0] = pk;
-        return pks[0..1];
+        var it = mem.tokenizeAny(u8, lines_str, "\r\n");
+        var i: usize = 0;
+        while (it.next() != null) : (i += 1) {
+            if (i == pks.len) return error.NoSpaceLeft;
+            const encoded_key = it.next() orelse return error.InvalidEncoding;
+            pks[i] = try decodeFromBase64(mem.trim(u8, encoded_key, " \t"));
+            if (pks[i].isSlhDsa() != pks[0].isSlhDsa()) return error.MixedAlgorithms;
+        }
+        if (i == 0) return error.InvalidEncoding;
+        return pks[0..i];
     }
 
     pub fn fromFile(allocator: mem.Allocator, pks: []PublicKey, path: []const u8, io: Io) ![]PublicKey {
@@ -233,7 +238,7 @@ pub const PublicKey = struct {
         }
 
         const algorithm = try sig.algorithm();
-        if (mem.eql(u8, &self.signature_algorithm, "SL") != (algorithm == .SlhDsa)) {
+        if (self.isSlhDsa() != (algorithm == .SlhDsa)) {
             return error.UnsupportedAlgorithm;
         }
 
@@ -277,7 +282,7 @@ pub const PublicKey = struct {
     }
 
     pub fn encodeToSsh(pk: PublicKey, buffer: *[getSshKeyLength()]u8) !void {
-        if (mem.eql(u8, &pk.signature_algorithm, "SL")) return error.UnsupportedAlgorithm;
+        if (pk.isSlhDsa()) return error.UnsupportedAlgorithm;
 
         var ssh_key: [4 + key_type.len + 4 + key_length]u8 = undefined;
         mem.writeInt(u32, ssh_key[0..4], key_type.len, Endian.big);
@@ -302,9 +307,8 @@ pub const PublicKey = struct {
         var file_writer = atomic.file.writer(io, &buf);
         const writer = &file_writer.interface;
 
-        const comment = "untrusted comment: minisign public key";
-        try writer.writeAll(comment);
-        try writer.writeAll("\n");
+        const name = if (self.isSlhDsa()) "minisign2" else "minisign";
+        try writer.print("untrusted comment: {s} public key\n", .{name});
 
         var bin: [42]u8 = undefined;
         @memcpy(bin[0..2], &self.signature_algorithm);
@@ -598,8 +602,9 @@ pub const SecretKey = struct {
         var arena = heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
 
+        const name = if (algorithm == .SlhDsa) "minisign2" else "minisign";
         return SecretKey{
-            .untrusted_comment = try arena.allocator().dupe(u8, "untrusted comment: minisign encrypted secret key"),
+            .untrusted_comment = try fmt.allocPrint(arena.allocator(), "untrusted comment: {s} encrypted secret key", .{name}),
             .signature_algorithm = sig_alg,
             .kdf_algorithm = "\x00\x00".*, // Unencrypted by default
             .checksum_algorithm = "B2".*,
@@ -731,11 +736,22 @@ test "SSH encoding" {
     const ssh_key = try pk.getSshKey();
     var pks: [2]PublicKey = undefined;
     try testing.expectEqualSlices(PublicKey, &.{ pk, pk }, try PublicKey.decode(&pks, &(ssh_key ++ ssh_key)));
-    try testing.expectError(error.NoSpaceLeft, PublicKey.decode(&.{}, &ssh_key));
+    try testing.expectError(error.NoSpaceLeft, PublicKey.decode(pks[0..1], &(ssh_key ++ ssh_key)));
 
     const pk_without_id = PublicKey{ .signature_algorithm = "Ed".*, .key_id = @splat(0), .key = pk.key };
     const crlf_key = "\r\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\r\n\r\n";
     try testing.expectEqualSlices(PublicKey, &.{pk_without_id}, try PublicKey.decodeFromSsh(&pks, crlf_key));
+}
+
+test "public key file with several keys" {
+    const ed25519_keys = "comment\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n" ++
+        "comment\nRUQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
+    const slh_dsa_key = "comment\r\nU0wBI0VniavN7yAhIiMkJSYnKCkqKywtLi+ZDOYph5KxKIRqjko6aJVM\r\n";
+    var pks: [3]PublicKey = undefined;
+    try testing.expectEqual(2, (try PublicKey.decode(&pks, ed25519_keys)).len);
+    try testing.expectEqual(2, (try PublicKey.decode(&pks, slh_dsa_key ++ slh_dsa_key)).len);
+    try testing.expectError(error.MixedAlgorithms, PublicKey.decode(&pks, ed25519_keys ++ slh_dsa_key));
+    try testing.expectError(error.NoSpaceLeft, PublicKey.decode(pks[0..1], ed25519_keys));
 }
 
 test "change the password of a key made by minisign" {
