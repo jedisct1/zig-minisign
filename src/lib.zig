@@ -308,7 +308,7 @@ pub const PublicKey = struct {
         const writer = &file_writer.interface;
 
         const name = if (self.isSlhDsa()) "minisign2" else "minisign";
-        try writer.print("untrusted comment: {s} public key\n", .{name});
+        try writer.print("untrusted comment: {s} public key {X:0>16}\n", .{ name, mem.readInt(u64, &self.key_id, Endian.little) });
 
         var bin: [42]u8 = undefined;
         @memcpy(bin[0..2], &self.signature_algorithm);

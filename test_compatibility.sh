@@ -129,21 +129,12 @@ fi
 
 # Test 7: Verify public key format compatibility
 log_test "Public key format compatibility"
-printf "\n\n" | $MINISIGN -G -p "$TEST_DIR/test7a.pub" -s "$TEST_DIR/test7a.key" >/dev/null 2>&1
-printf "\n" | $MINIZIGN -G -E -s "$TEST_DIR/test7b.key" -p "$TEST_DIR/test7b.pub" >/dev/null 2>&1
-
-# Both should be able to read each other's public keys
-if [ -f "$TEST_DIR/test7a.pub" ] && [ -f "$TEST_DIR/test7b.pub" ]; then
-    # Check that both public keys have the same structure
-    C_LINES=$(wc -l < "$TEST_DIR/test7a.pub")
-    ZIG_LINES=$(wc -l < "$TEST_DIR/test7b.pub")
-    if [ "$C_LINES" -eq "$ZIG_LINES" ]; then
-        log_pass
-    else
-        log_fail "Public key format differs: C=$C_LINES lines, Zig=$ZIG_LINES lines"
-    fi
+$MINISIGN -G -W -p "$TEST_DIR/test7a.pub" -s "$TEST_DIR/test7.key" >/dev/null 2>&1
+$MINIZIGN -R -s "$TEST_DIR/test7.key" -p "$TEST_DIR/test7b.pub" >/dev/null 2>&1
+if cmp -s "$TEST_DIR/test7a.pub" "$TEST_DIR/test7b.pub"; then
+    log_pass
 else
-    log_fail "Public key files not created"
+    log_fail "Public key files differ"
 fi
 
 # Test 8: Verify signature format compatibility
