@@ -425,6 +425,14 @@ pub const SecretKey = struct {
         return SecretKey.decode(allocator, sk_str);
     }
 
+    fn computeChecksum(signature_algorithm: *const [2]u8, key_id: *const [8]u8, secret_key: *const [64]u8) [32]u8 {
+        var hasher = Blake2b256.init(.{});
+        hasher.update(signature_algorithm);
+        hasher.update(key_id);
+        hasher.update(secret_key);
+        return hasher.finalResult();
+    }
+
     fn xorData(self: *SecretKey, stream: []const u8) void {
         var data: [104]u8 = undefined;
         @memcpy(data[0..8], &self.key_id);
@@ -458,12 +466,7 @@ pub const SecretKey = struct {
         for (&decrypted_checksum, stream[72..104]) |*byte, key| byte.* ^= key;
 
         // Verify checksum before mutating the stored encrypted fields.
-        var computed_checksum: [32]u8 = undefined;
-        var hasher = Blake2b256.init(.{});
-        hasher.update(&self.signature_algorithm);
-        hasher.update(&decrypted_key_id);
-        hasher.update(&decrypted_secret_key);
-        hasher.final(&computed_checksum);
+        const computed_checksum = computeChecksum(&self.signature_algorithm, &decrypted_key_id, &decrypted_secret_key);
 
         if (!crypto.timing_safe.eql([32]u8, computed_checksum, decrypted_checksum)) {
             return error.WrongPassword;
@@ -472,6 +475,7 @@ pub const SecretKey = struct {
         self.key_id = decrypted_key_id;
         self.secret_key = decrypted_secret_key;
         self.checksum = decrypted_checksum;
+        self.kdf_algorithm = "\x00\x00".*;
     }
 
     pub fn signFile(
@@ -542,15 +546,7 @@ pub const SecretKey = struct {
 
         // The Ed25519 secret key already contains seed (32) + public key (32) = 64 bytes
         const secret_key = keypair.secret_key.bytes;
-
-        // Compute checksum: Blake2b-256(signature_algorithm || key_id || secret_key)
-        var checksum: [32]u8 = undefined;
-        var hasher = Blake2b256.init(.{});
         const sig_alg = "Ed".*;
-        hasher.update(&sig_alg);
-        hasher.update(&key_id);
-        hasher.update(&secret_key);
-        hasher.final(&checksum);
 
         var arena = heap.ArenaAllocator.init(allocator);
         errdefer arena.deinit();
@@ -565,7 +561,7 @@ pub const SecretKey = struct {
             .kdf_memlimit = 0,
             .key_id = key_id,
             .secret_key = secret_key,
-            .checksum = checksum,
+            .checksum = computeChecksum(&sig_alg, &key_id, &secret_key),
             .arena = arena, // Keep this last to avoid a leak
         };
     }
@@ -587,6 +583,8 @@ pub const SecretKey = struct {
         const params = crypto.pwhash.scrypt.Params.fromLimits(self.kdf_opslimit, @intCast(self.kdf_memlimit));
         try crypto.pwhash.scrypt.kdf(allocator, &stream, password, &self.kdf_salt, params);
 
+        // Keys made by minisign may not have a checksum yet
+        self.checksum = computeChecksum(&self.signature_algorithm, &self.key_id, &self.secret_key);
         self.xorData(&stream);
         self.kdf_algorithm = "Sc".*;
     }
@@ -665,4 +663,17 @@ test "SSH encoding" {
     const ssh_key = pk.getSshKey();
     var pks: [2]PublicKey = undefined;
     try testing.expectEqualSlices(PublicKey, &.{ pk, pk }, try PublicKey.decode(&pks, &(ssh_key ++ ssh_key)));
+}
+
+test "change the password of a key made by minisign" {
+    var sk = try SecretKey.generate(testing.allocator, testing.io);
+    defer sk.deinit();
+    const secret_key = sk.secret_key;
+    sk.checksum = @splat(0);
+    for ([_][]const u8{ "old", "new" }) |password| {
+        try sk.encrypt(testing.allocator, testing.io, password);
+        try testing.expectError(error.WrongPassword, sk.decrypt(testing.allocator, "wrong"));
+        try sk.decrypt(testing.allocator, password);
+        try testing.expectEqual(secret_key, sk.secret_key);
+    }
 }

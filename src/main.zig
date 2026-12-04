@@ -78,8 +78,6 @@ fn changePassword(allocator: mem.Allocator, io: Io, sk_path: []const u8) !void {
             return error.PasswordMismatch;
         }
         try sk.encrypt(allocator, io, new_password);
-    } else {
-        sk.kdf_algorithm = "\x00\x00".*;
     }
 
     try sk.toFile(io, sk_path);
