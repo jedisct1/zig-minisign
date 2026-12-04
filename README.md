@@ -60,10 +60,9 @@ minizign -G -s minisign.key -p minisign.pub
 
 This will prompt for a password to encrypt the secret key. Leave empty for an unencrypted key.
 
-New keys use SLH-DSA-SHA2-128s, a signature scheme designed to resist quantum computers.
-Signatures are larger than with Ed25519, about 10 kB, and can't be verified by `minisign` yet.
+New keys use SLH-DSA-SHA2-128s, a conservative signature scheme designed to resist quantum computers and AI models.
 
-If you need compatibility with `minisign`, or an SSH-encoded public key, add `-E` to generate an Ed25519 key pair instead:
+If you need compatibility with implementations that don't support the new signature system yet, or an SSH-encoded public key, add `-E` to generate an Ed25519 key pair instead:
 
 ```sh
 minizign -G -E -s minisign.key -p minisign.pub
