@@ -392,7 +392,7 @@ pub const SecretKey = struct {
         var bin: [158]u8 = undefined;
         try decodeBase64(&bin, encoded_key);
 
-        var sk = SecretKey{
+        const sk = SecretKey{
             .arena = arena,
             .untrusted_comment = untrusted_comment,
             .signature_algorithm = bin[0..2].*,
@@ -411,6 +411,9 @@ pub const SecretKey = struct {
         }
         if (!mem.eql(u8, &sk.checksum_algorithm, "B2")) {
             return error.UnsupportedChecksumAlgorithm;
+        }
+        if (!mem.eql(u8, &sk.kdf_algorithm, "\x00\x00") and !mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
+            return error.UnsupportedKdfAlgorithm;
         }
 
         return sk;
