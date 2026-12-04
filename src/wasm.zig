@@ -40,14 +40,14 @@ pub const Result = enum(isize) {
     fn fromPointer(ptr: *anyopaque) Result {
         const int: usize = @intFromPtr(ptr);
         if (@clz(int) == 0) return .OutOfMemory;
-        return @enumFromInt(int);
+        return @fromBackingInt(@intCast(int));
     }
 };
 
 /// Allocate a buffer in wasm memory
 export fn allocate(len: u32) Result {
     // An empty buffer is never read, so any address that doesn't look like an error will do.
-    if (len == 0) return @enumFromInt(1);
+    if (len == 0) return @fromBackingInt(@intCast(1));
     const buf = alloc.alloc(u8, len) catch |e| switch (e) {
         error.OutOfMemory => return .OutOfMemory,
     };
@@ -146,7 +146,7 @@ export fn publicKeyDecodeFromSsh(
         error.NoSpaceLeft => return .NoSpaceLeft,
         error.Overflow => return .Overflow,
     };
-    return @enumFromInt(result.len);
+    return @fromBackingInt(@intCast(result.len));
 }
 
 /// Releases a PublicKey object allocated by publicKeyDecodeFromBase64.
@@ -198,7 +198,7 @@ export fn verifierVerify(verifier: *Verifier) Result {
         error.IdentityElement => return .IdentityElement,
         error.WeakPublicKey => return .WeakPublicKey,
     };
-    return @enumFromInt(1);
+    return @fromBackingInt(@intCast(1));
 }
 
 /// De-initialize a verifier struct from a call to publicKeyVerifier
@@ -219,7 +219,7 @@ const test_message = "Hello, World!";
 
 test "allocate and free" {
     for ([_]u32{ 0, 100 }) |len| {
-        const ptr_int = @intFromEnum(allocate(len));
+        const ptr_int = @backingInt(allocate(len));
         try testing.expect(ptr_int > 0);
 
         const ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(ptr_int)));
@@ -230,7 +230,7 @@ test "allocate and free" {
 
 test "signatureDecode valid signature" {
     const result = signatureDecode(test_signature.ptr, test_signature.len);
-    const ptr_int = @intFromEnum(result);
+    const ptr_int = @backingInt(result);
     try testing.expect(ptr_int > 0);
 
     const sig: *Signature = @ptrFromInt(@as(usize, @intCast(ptr_int)));
@@ -255,7 +255,7 @@ test "signatureDecode empty input" {
 
 test "publicKeyDecodeFromBase64 valid key" {
     const result = publicKeyDecodeFromBase64(test_public_key_base64.ptr, test_public_key_base64.len);
-    const ptr_int = @intFromEnum(result);
+    const ptr_int = @backingInt(result);
     try testing.expect(ptr_int > 0);
 
     const pk: *PublicKey = @ptrFromInt(@as(usize, @intCast(ptr_int)));
@@ -279,7 +279,7 @@ test "publicKeyDecodeFromSsh valid key" {
     var pks: [1]PublicKey = undefined;
 
     const result = publicKeyDecodeFromSsh(&pks, pks.len, ssh_key.ptr, ssh_key.len);
-    const count = @intFromEnum(result);
+    const count = @backingInt(result);
     try testing.expectEqual(1, count);
     try testing.expect(!std.mem.allEqual(u8, &pks[0].key_id, 0));
 }
@@ -296,19 +296,19 @@ test "publicKeyDecodeFromSsh invalid format" {
 
 fn testVerification(comptime public_key: []const u8, comptime signature: []const u8, comptime message: []const u8) !void {
     const pk_result = publicKeyDecodeFromBase64(public_key.ptr, public_key.len);
-    const pk_ptr_int = @intFromEnum(pk_result);
+    const pk_ptr_int = @backingInt(pk_result);
     try testing.expect(pk_ptr_int > 0);
     const pk: *PublicKey = @ptrFromInt(@as(usize, @intCast(pk_ptr_int)));
     defer publicKeyDeinit(pk);
 
     const sig_result = signatureDecode(signature.ptr, signature.len);
-    const sig_ptr_int = @intFromEnum(sig_result);
+    const sig_ptr_int = @backingInt(sig_result);
     try testing.expect(sig_ptr_int > 0);
     const sig: *Signature = @ptrFromInt(@as(usize, @intCast(sig_ptr_int)));
     defer signatureDeinit(sig);
 
     const verifier_result = publicKeyVerifier(pk, sig);
-    const verifier_ptr_int = @intFromEnum(verifier_result);
+    const verifier_ptr_int = @backingInt(verifier_result);
     try testing.expect(verifier_ptr_int > 0);
     const verifier: *Verifier = @ptrFromInt(@as(usize, @intCast(verifier_ptr_int)));
     defer verifierDeinit(verifier);
@@ -316,7 +316,7 @@ fn testVerification(comptime public_key: []const u8, comptime signature: []const
     verifierUpdate(verifier, message.ptr, message.len);
 
     const verify_result = verifierVerify(verifier);
-    try testing.expectEqual(1, @intFromEnum(verify_result));
+    try testing.expectEqual(1, @backingInt(verify_result));
 }
 
 test "full verification workflow with prehash signature" {
@@ -329,19 +329,19 @@ test "full verification workflow with SLH-DSA signature" {
 
 test "verification fails with wrong message" {
     const pk_result = publicKeyDecodeFromBase64(test_public_key_base64.ptr, test_public_key_base64.len);
-    const pk_ptr_int = @intFromEnum(pk_result);
+    const pk_ptr_int = @backingInt(pk_result);
     try testing.expect(pk_ptr_int > 0);
     const pk: *PublicKey = @ptrFromInt(@as(usize, @intCast(pk_ptr_int)));
     defer publicKeyDeinit(pk);
 
     const sig_result = signatureDecode(test_signature.ptr, test_signature.len);
-    const sig_ptr_int = @intFromEnum(sig_result);
+    const sig_ptr_int = @backingInt(sig_result);
     try testing.expect(sig_ptr_int > 0);
     const sig: *Signature = @ptrFromInt(@as(usize, @intCast(sig_ptr_int)));
     defer signatureDeinit(sig);
 
     const verifier_result = publicKeyVerifier(pk, sig);
-    const verifier_ptr_int = @intFromEnum(verifier_result);
+    const verifier_ptr_int = @backingInt(verifier_result);
     try testing.expect(verifier_ptr_int > 0);
     const verifier: *Verifier = @ptrFromInt(@as(usize, @intCast(verifier_ptr_int)));
     defer verifierDeinit(verifier);
@@ -357,13 +357,13 @@ test "verifier with key ID mismatch" {
     const different_pk_base64 = "RWQ/aDkoT504Nren5nFravQC1+BBRKriJSESwsBHC4JRAuQEGqiMnuup";
 
     const pk_result = publicKeyDecodeFromBase64(different_pk_base64.ptr, different_pk_base64.len);
-    const pk_ptr_int = @intFromEnum(pk_result);
+    const pk_ptr_int = @backingInt(pk_result);
     try testing.expect(pk_ptr_int > 0);
     const pk: *PublicKey = @ptrFromInt(@as(usize, @intCast(pk_ptr_int)));
     defer publicKeyDeinit(pk);
 
     const sig_result = signatureDecode(test_signature.ptr, test_signature.len);
-    const sig_ptr_int = @intFromEnum(sig_result);
+    const sig_ptr_int = @backingInt(sig_result);
     try testing.expect(sig_ptr_int > 0);
     const sig: *Signature = @ptrFromInt(@as(usize, @intCast(sig_ptr_int)));
     defer signatureDeinit(sig);
@@ -374,19 +374,19 @@ test "verifier with key ID mismatch" {
 
 test "incremental verification" {
     const pk_result = publicKeyDecodeFromBase64(test_public_key_base64.ptr, test_public_key_base64.len);
-    const pk_ptr_int = @intFromEnum(pk_result);
+    const pk_ptr_int = @backingInt(pk_result);
     try testing.expect(pk_ptr_int > 0);
     const pk: *PublicKey = @ptrFromInt(@as(usize, @intCast(pk_ptr_int)));
     defer publicKeyDeinit(pk);
 
     const sig_result = signatureDecode(test_signature.ptr, test_signature.len);
-    const sig_ptr_int = @intFromEnum(sig_result);
+    const sig_ptr_int = @backingInt(sig_result);
     try testing.expect(sig_ptr_int > 0);
     const sig: *Signature = @ptrFromInt(@as(usize, @intCast(sig_ptr_int)));
     defer signatureDeinit(sig);
 
     const verifier_result = publicKeyVerifier(pk, sig);
-    const verifier_ptr_int = @intFromEnum(verifier_result);
+    const verifier_ptr_int = @backingInt(verifier_result);
     try testing.expect(verifier_ptr_int > 0);
     const verifier: *Verifier = @ptrFromInt(@as(usize, @intCast(verifier_ptr_int)));
     defer verifierDeinit(verifier);
@@ -396,5 +396,5 @@ test "incremental verification" {
     }
 
     const verify_result = verifierVerify(verifier);
-    try testing.expectEqual(1, @intFromEnum(verify_result));
+    try testing.expectEqual(1, @backingInt(verify_result));
 }
