@@ -1,7 +1,7 @@
 .{
     .name = .minizign,
     .version = "0.1.14",
-    .minimum_zig_version = "0.18.0-dev.954+60635c2bd",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0x550c194b717c0d82,
     .paths = .{
         "LICENSE",
@@ -17,8 +17,8 @@
             .lazy = true,
         },
         .slh_dsa = .{
-            .url = "git+https://github.com/jedisct1/zig-slh-dsa?ref=0.1.1#10963dc0273fb5a806825115bb72a1f35a36540d",
-            .hash = "slh_dsa-0.1.1-Wu8MCsTTAAB8mEmleLuISY5naYl8jBFtJj050LZjnkbF",
+            .url = "git+https://github.com/jedisct1/zig-slh-dsa?ref=0.1.2#dbb864919d83e31c043f25343b9c720e1f793dae",
+            .hash = "slh_dsa-0.1.2-Wu8MCl7VAADsFRPduxSGTq3tn2mYlUjwTMJYojW-4oO_",
         },
     },
 }
