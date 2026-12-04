@@ -513,13 +513,13 @@ pub const SecretKey = struct {
         errdefer sig_arena.deinit();
 
         return Signature{
-            .arena = sig_arena,
             .untrusted_comment = try sig_arena.allocator().dupe(u8, ""),
             .signature_algorithm = "ED".*,
             .key_id = self.key_id,
             .signature = sig_bytes.toBytes(),
             .trusted_comment = try sig_arena.allocator().dupe(u8, trusted_comment),
             .global_signature = (try keypair.sign(global_data, null)).toBytes(),
+            .arena = sig_arena, // Keep this last to avoid a leak
         };
     }
 
@@ -556,7 +556,6 @@ pub const SecretKey = struct {
         errdefer arena.deinit();
 
         return SecretKey{
-            .arena = arena,
             .untrusted_comment = try arena.allocator().dupe(u8, "untrusted comment: minisign encrypted secret key"),
             .signature_algorithm = sig_alg,
             .kdf_algorithm = "\x00\x00".*, // Unencrypted by default
@@ -567,6 +566,7 @@ pub const SecretKey = struct {
             .key_id = key_id,
             .secret_key = secret_key,
             .checksum = checksum,
+            .arena = arena, // Keep this last to avoid a leak
         };
     }
 
@@ -630,3 +630,32 @@ pub const SecretKey = struct {
         try atomic.replace(io);
     }
 };
+
+const testing = std.testing;
+
+test "sign and verify a file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [64]u8 = undefined;
+    const sig_path = try fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/sig", .{tmp.sub_path});
+    const fd = try tmp.dir.createFile(testing.io, "file", .{ .read = true });
+    defer fd.close(testing.io);
+    try fd.writeStreamingAll(testing.io, "test");
+
+    var sk = try SecretKey.generate(testing.allocator, testing.io);
+    defer sk.deinit();
+    const pk = sk.getPublicKey();
+
+    for ([_][]const u8{"comment"}) |trusted_comment| {
+        var signed = try sk.signFile(testing.allocator, testing.io, fd, true, trusted_comment);
+        defer signed.deinit();
+        try signed.toFile(testing.io, sig_path, "");
+
+        var sig = try Signature.fromFile(testing.allocator, sig_path, testing.io);
+        defer sig.deinit();
+        try pk.verifyFile(testing.allocator, testing.io, fd, sig, true);
+
+        sig.trusted_comment = sig.untrusted_comment;
+        try testing.expectError(error.SignatureVerificationFailed, pk.verifyFile(testing.allocator, testing.io, fd, sig, true));
+    }
+}
