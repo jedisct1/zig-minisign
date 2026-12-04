@@ -36,25 +36,24 @@ pub const Result = enum(isize) {
         }
     }
 
-    /// Given a pointer, convert it first to an integer, and then to the
-    /// Result enum type. Asserts the highest bit is *not* set.
+    /// An address above 2 GB would look like an error, so we treat it as running out of memory.
     fn fromPointer(ptr: *anyopaque) Result {
         const int: usize = @intFromPtr(ptr);
-
-        // Assert that the first bit is not set since that would
-        // make it a negative value.
-        std.debug.assert(@clz(int) >= 1);
-
+        if (@clz(int) == 0) return .OutOfMemory;
         return @enumFromInt(int);
     }
 };
 
 /// Allocate a buffer in wasm memory
 export fn allocate(len: u32) Result {
+    // An empty buffer is never read, so any address that doesn't look like an error will do.
+    if (len == 0) return @enumFromInt(1);
     const buf = alloc.alloc(u8, len) catch |e| switch (e) {
         error.OutOfMemory => return .OutOfMemory,
     };
-    return Result.fromPointer(buf.ptr);
+    const result = Result.fromPointer(buf.ptr);
+    if (result == .OutOfMemory) alloc.free(buf);
+    return result;
 }
 
 /// Free a buffer in wasm memory
@@ -218,32 +217,15 @@ const test_signature = "untrusted comment: signature from minizign secret key\n"
 
 const test_message = "Hello, World!";
 
-test "Result enum values are negative" {
-    try testing.expect(@intFromEnum(Result.OutOfMemory) < 0);
-    try testing.expect(@intFromEnum(Result.InvalidEncoding) < 0);
-    try testing.expect(@intFromEnum(Result.SignatureVerificationFailed) < 0);
-}
-
 test "allocate and free" {
-    const result = allocate(100);
-    const ptr_int = @intFromEnum(result);
-    try testing.expect(ptr_int > 0);
+    for ([_]u32{ 0, 100 }) |len| {
+        const ptr_int = @intFromEnum(allocate(len));
+        try testing.expect(ptr_int > 0);
 
-    const ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(ptr_int)));
-    @memset(ptr[0..100], 0xAA);
-    free(ptr, 100);
-}
-
-test "allocate large buffer" {
-    const result = allocate(1024);
-    const ptr_int = @intFromEnum(result);
-    try testing.expect(ptr_int > 0);
-
-    const ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(ptr_int)));
-    for (0..1024) |i| {
-        ptr[i] = @truncate(i);
+        const ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(ptr_int)));
+        @memset(ptr[0..len], 0xAA);
+        free(ptr, len);
     }
-    free(ptr, 1024);
 }
 
 test "signatureDecode valid signature" {
@@ -287,8 +269,8 @@ test "publicKeyDecodeFromBase64 invalid length" {
 }
 
 test "publicKeyDecodeFromBase64 invalid base64" {
-    const invalid_key = "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!";
-    const result = publicKeyDecodeFromBase64(invalid_key.ptr, 56);
+    const invalid_key: [56]u8 = @splat('!');
+    const result = publicKeyDecodeFromBase64(&invalid_key, invalid_key.len);
     try testing.expectEqual(Result.InvalidCharacter, result);
 }
 
@@ -298,8 +280,8 @@ test "publicKeyDecodeFromSsh valid key" {
 
     const result = publicKeyDecodeFromSsh(&pks, pks.len, ssh_key.ptr, ssh_key.len);
     const count = @intFromEnum(result);
-    try testing.expectEqual(@as(isize, 1), count);
-    try testing.expect(!std.mem.eql(u8, &pks[0].key_id, &@as([8]u8, @splat(0))));
+    try testing.expectEqual(1, count);
+    try testing.expect(!std.mem.allEqual(u8, &pks[0].key_id, 0));
 }
 
 test "publicKeyDecodeFromSsh invalid format" {
@@ -308,6 +290,8 @@ test "publicKeyDecodeFromSsh invalid format" {
 
     const result = publicKeyDecodeFromSsh(&pks, pks.len, invalid_ssh.ptr, invalid_ssh.len);
     try testing.expectEqual(Result.InvalidEncoding, result);
+
+    try testing.expectEqual(Result.NoSpaceLeft, publicKeyDecodeFromSsh(&pks, 0, invalid_ssh.ptr, invalid_ssh.len));
 }
 
 fn testVerification(comptime public_key: []const u8, comptime signature: []const u8, comptime message: []const u8) !void {
@@ -332,7 +316,7 @@ fn testVerification(comptime public_key: []const u8, comptime signature: []const
     verifierUpdate(verifier, message.ptr, message.len);
 
     const verify_result = verifierVerify(verifier);
-    try testing.expectEqual(@as(isize, 1), @intFromEnum(verify_result));
+    try testing.expectEqual(1, @intFromEnum(verify_result));
 }
 
 test "full verification workflow with prehash signature" {
@@ -408,9 +392,9 @@ test "incremental verification" {
     defer verifierDeinit(verifier);
 
     for (test_message) |byte| {
-        verifierUpdate(verifier, @as([*]const u8, @ptrCast(&byte)), 1);
+        verifierUpdate(verifier, @ptrCast(&byte), 1);
     }
 
     const verify_result = verifierVerify(verifier);
-    try testing.expectEqual(@as(isize, 1), @intFromEnum(verify_result));
+    try testing.expectEqual(1, @intFromEnum(verify_result));
 }

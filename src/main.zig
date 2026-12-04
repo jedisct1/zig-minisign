@@ -26,7 +26,7 @@ extern "kernel32" fn GetConsoleMode(hConsoleHandle: std.os.windows.HANDLE, lpMod
 extern "kernel32" fn SetConsoleMode(hConsoleHandle: std.os.windows.HANDLE, dwMode: std.os.windows.DWORD) callconv(.winapi) std.os.windows.BOOL;
 
 fn verify(allocator: mem.Allocator, io: Io, pks: []const PublicKey, path: []const u8, sig: Signature, prehash: ?bool) !void {
-    var had_key_id_mismatch = false;
+    var all_key_id_mismatch = pks.len > 0;
     var i: usize = pks.len;
     while (i > 0) {
         i -= 1;
@@ -35,12 +35,12 @@ fn verify(allocator: mem.Allocator, io: Io, pks: []const PublicKey, path: []cons
         if (pks[i].verifyFile(allocator, io, fd, sig, prehash)) |_| {
             return;
         } else |err| {
-            if (err == error.KeyIdMismatch) {
-                had_key_id_mismatch = true;
+            if (err != error.KeyIdMismatch) {
+                all_key_id_mismatch = false;
             }
         }
     }
-    return if (had_key_id_mismatch) error.KeyIdMismatch else error.SignatureVerificationFailed;
+    return if (all_key_id_mismatch) error.KeyIdMismatch else error.SignatureVerificationFailed;
 }
 
 fn generate(allocator: mem.Allocator, io: Io, algorithm: SecretKey.Algorithm, sk_path: []const u8, pk_path: []const u8, password: ?[]const u8) !void {
@@ -86,6 +86,31 @@ fn changePassword(allocator: mem.Allocator, io: Io, sk_path: []const u8) !void {
     try sk.toFile(io, sk_path);
 }
 
+fn print(io: Io, file: File, comptime format: []const u8, args: anytype) !void {
+    var writer = file.writerStreaming(io, &.{});
+    try writer.interface.print(format, args);
+}
+
+fn readLine(allocator: mem.Allocator, io: Io, file: File) ![]u8 {
+    var line: Io.Writer.Allocating = .init(allocator);
+    defer line.deinit();
+    // With a larger buffer, we would also read the answers to the next prompts.
+    var buf: [1]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    const len = try reader.interface.streamDelimiterEnding(&line.writer, '\n');
+    if (len == 0 and reader.interface.bufferedLen() == 0) return error.EndOfStream;
+    if (mem.endsWith(u8, line.written(), "\r")) line.shrinkRetainingCapacity(len - 1);
+    return line.toOwnedSlice();
+}
+
+fn confirmOverwrite(arena: mem.Allocator, io: Io) !void {
+    try print(io, .stderr(), "Overwrite? (y/N): ", .{});
+    const response = readLine(arena, io, .stdin()) catch "";
+    if (std.ascii.eqlIgnoreCase(mem.trim(u8, response, &std.ascii.whitespace), "y")) return;
+    try print(io, .stderr(), "Aborted.\n", .{});
+    process.exit(1);
+}
+
 fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) ![]u8 {
     const stderr = File.stderr();
     const builtin = @import("builtin");
@@ -114,14 +139,20 @@ fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) !
     else
         false;
 
-    // POSIX terminal state
-    var original_termios: if (has_termios) std.posix.termios else void = undefined;
-    // Windows console state
-    var original_console_mode: if (is_windows) std.os.windows.DWORD else void = undefined;
+    const TerminalMode = if (has_termios) std.posix.termios else if (is_windows) std.os.windows.DWORD else void;
+    var original_mode: ?TerminalMode = null;
+    defer if (original_mode) |mode| {
+        stderr.writeStreamingAll(io, "\n") catch {};
+        if (has_termios) {
+            std.posix.tcsetattr(input_file.handle, .FLUSH, mode) catch {};
+        } else if (is_windows) {
+            _ = SetConsoleMode(input_file.handle, mode);
+        }
+    };
 
     if (has_termios and is_terminal) {
-        original_termios = try std.posix.tcgetattr(input_file.handle);
-        var raw = original_termios;
+        const termios = try std.posix.tcgetattr(input_file.handle);
+        var raw = termios;
 
         // Set raw mode to prevent any buffering
         // Disable canonical mode (line buffering)
@@ -146,42 +177,36 @@ fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) !
         raw.cc[@intFromEnum(std.posix.V.TIME)] = 0; // No timeout
 
         try std.posix.tcsetattr(input_file.handle, .FLUSH, raw);
+        original_mode = termios;
         try stderr.writeStreamingAll(io, prompt);
     } else if (is_windows and is_terminal) {
         const windows = std.os.windows;
         const handle = input_file.handle;
-        if (GetConsoleMode(handle, &original_console_mode).toBool()) {
-            // Disable echo and line input
+        var mode: windows.DWORD = undefined;
+        // Some terminals, like the one that comes with Git Bash, can't hide the password, but typing it should still work.
+        if (GetConsoleMode(handle, &mode).toBool()) {
             const ENABLE_ECHO_INPUT: windows.DWORD = 0x0004;
             const ENABLE_LINE_INPUT: windows.DWORD = 0x0002;
-            const new_mode = original_console_mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
-            _ = SetConsoleMode(handle, new_mode);
+            const new_mode = mode & ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
+            if (!SetConsoleMode(handle, new_mode).toBool()) {
+                return error.ConsoleModeFailed;
+            }
+            original_mode = mode;
         }
         try stderr.writeStreamingAll(io, prompt);
     }
-    defer if (has_termios and is_terminal) {
-        stderr.writeStreamingAll(io, "\n") catch {};
-        std.posix.tcsetattr(input_file.handle, .FLUSH, original_termios) catch {};
-    };
-    defer if (is_windows and is_terminal) {
-        stderr.writeStreamingAll(io, "\n") catch {};
-        _ = SetConsoleMode(input_file.handle, original_console_mode);
-    };
-
-    // Read password character by character in raw mode
-    var password: std.ArrayList(u8) = .empty;
-    defer password.deinit(allocator);
 
     if ((has_termios or is_windows) and is_terminal) {
-        // Raw mode: read character by character
+        var password: std.ArrayList(u8) = .empty;
+        defer password.deinit(allocator);
         var buf: [1]u8 = undefined;
+        var reader = input_file.readerStreaming(io, &buf);
         while (true) {
-            _ = input_file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            const c = reader.interface.takeByte() catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => return err,
             };
 
-            const c = buf[0];
             if (c == '\n' or c == '\r') {
                 break;
             } else if (c == 127 or c == 8) { // Backspace or Delete
@@ -194,15 +219,10 @@ fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) !
                 try password.append(allocator, c);
             }
         }
-    } else {
-        // Non-terminal: read line normally
-        var reader_buf: [1024]u8 = undefined;
-        var reader = input_file.reader(io, &reader_buf);
-        const line = try reader.interface.takeDelimiterExclusive('\n');
-        try password.appendSlice(allocator, line);
+        return password.toOwnedSlice(allocator);
     }
 
-    return password.toOwnedSlice(allocator);
+    return readLine(allocator, io, input_file);
 }
 
 const build_options = @import("build_options");
@@ -230,7 +250,7 @@ const params = clap.parseParamsComptime(
 
 fn usage(io: Io) noreturn {
     var buf: [1024]u8 = undefined;
-    var stderr_writer = File.stderr().writer(io, &buf);
+    var stderr_writer = File.stderr().writerStreaming(io, &buf);
     const stderr = &stderr_writer.interface;
     stderr.writeAll("Usage:\n") catch unreachable;
     clap.help(stderr, clap.Help, &params, .{}) catch unreachable;
@@ -314,9 +334,7 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     // Verify that the system CSPRNG is properly seeded
     var dummy_byte: [1]u8 = undefined;
     io.randomSecure(&dummy_byte) catch |err| {
-        var stderr_writer = File.stderr().writer(io, &.{});
-        const stderr = &stderr_writer.interface;
-        stderr.print("Error: Failed to obtain secure randomness: {s}\n", .{@errorName(err)}) catch {};
+        print(io, .stderr(), "Error: Failed to obtain secure randomness: {s}\n", .{@errorName(err)}) catch {};
         process.exit(1);
     };
 
@@ -326,19 +344,14 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     }, args, .{
         .allocator = gpa_allocator,
     }) catch |err| {
-        var buf: [1024]u8 = undefined;
-        var stderr_writer = File.stderr().writer(io, &buf);
-        const stderr = &stderr_writer.interface;
-        stderr.print("Error parsing arguments: {s}\n", .{@errorName(err)}) catch {};
-        stderr.flush() catch {};
+        print(io, .stderr(), "Error parsing arguments: {s}\n", .{@errorName(err)}) catch {};
         usage(io);
     };
     defer res.deinit();
 
     if (res.args.help != 0) usage(io);
     if (res.args.version != 0) {
-        var stdout_writer = File.stdout().writer(io, &.{});
-        stdout_writer.interface.writeAll("minizign " ++ build_options.version ++ "\n") catch {};
+        print(io, .stdout(), "minizign {s}\n", .{build_options.version}) catch {};
         process.exit(0);
     }
     const quiet = res.args.quiet;
@@ -359,16 +372,14 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     const sk_path = sk_path_arg orelse default_sk_path;
 
     if (res.args.ed25519 != 0 and !generate_mode) {
-        var stderr_writer = File.stderr().writer(io, &.{});
-        stderr_writer.interface.writeAll("Error: -E can only be used with -G, to generate a new key pair\n") catch {};
+        print(io, .stderr(), "Error: -E can only be used with -G, to generate a new key pair\n", .{}) catch {};
         usage(io);
     }
 
     // Handle key generation mode
     if (generate_mode) {
         if (sk_path == null) {
-            var stderr_writer = File.stderr().writer(io, &.{});
-            stderr_writer.interface.writeAll("Error: Secret key path (-s) is required for key generation\n") catch {};
+            print(io, .stderr(), "Error: Secret key path (-s) is required for key generation\n", .{}) catch {};
             usage(io);
         }
 
@@ -383,32 +394,14 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         const pk_exists = if (Dir.cwd().access(io, public_key_path, .{})) true else |_| false;
 
         if (sk_exists or pk_exists) {
-            const stderr = File.stderr();
-            const stdin = File.stdin();
-            var stderr_writer = stderr.writer(io, &.{});
-            const writer = &stderr_writer.interface;
-
             if (sk_exists and pk_exists) {
-                try writer.writeAll("Warning: Both key files already exist:\n");
-                try writer.print("  {s}\n", .{sk_path.?});
-                try writer.print("  {s}\n", .{public_key_path});
+                try print(io, .stderr(), "Warning: Both key files already exist:\n  {s}\n  {s}\n", .{ sk_path.?, public_key_path });
             } else if (sk_exists) {
-                try writer.print("Warning: Secret key file already exists: {s}\n", .{sk_path.?});
+                try print(io, .stderr(), "Warning: Secret key file already exists: {s}\n", .{sk_path.?});
             } else {
-                try writer.print("Warning: Public key file already exists: {s}\n", .{public_key_path});
+                try print(io, .stderr(), "Warning: Public key file already exists: {s}\n", .{public_key_path});
             }
-
-            try stderr.writeStreamingAll(io, "Overwrite? (y/N): ");
-
-            var response_buf: [10]u8 = undefined;
-            var reader = stdin.reader(io, &response_buf);
-            const response = reader.interface.takeDelimiterExclusive('\n') catch "";
-
-            const trimmed = mem.trim(u8, response, &std.ascii.whitespace);
-            if (!mem.eql(u8, trimmed, "y") and !mem.eql(u8, trimmed, "Y")) {
-                try writer.writeAll("Aborted.\n");
-                process.exit(1);
-            }
+            try confirmOverwrite(arena.allocator(), io);
         }
 
         const password = try getPasswordWithPrompt(arena.allocator(), io, "Enter password (leave empty for unencrypted key): ");
@@ -420,18 +413,14 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         try generate(arena.allocator(), io, algorithm, sk_path.?, public_key_path, pwd);
 
         if (quiet == 0) {
-            var stdout_writer = File.stdout().writer(io, &.{});
-            const writer = &stdout_writer.interface;
-            try writer.print("Secret key written to {s}\n", .{sk_path.?});
-            try writer.print("Public key written to {s}\n", .{public_key_path});
+            try print(io, .stdout(), "Secret key written to {s}\nPublic key written to {s}\n", .{ sk_path.?, public_key_path });
         }
         return;
     }
 
     if (recreate_mode) {
         if (sk_path == null) {
-            var stderr_writer = File.stderr().writer(io, &.{});
-            stderr_writer.interface.writeAll("Error: Secret key path (-s) is required for recreating public key\n") catch {};
+            print(io, .stderr(), "Error: Secret key path (-s) is required for recreating public key\n", .{}) catch {};
             usage(io);
         }
 
@@ -444,23 +433,8 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
 
         const pk_exists = if (Dir.cwd().access(io, public_key_path, .{})) true else |_| false;
         if (pk_exists) {
-            const stderr = File.stderr();
-            const stdin = File.stdin();
-            var stderr_writer = stderr.writer(io, &.{});
-            const writer = &stderr_writer.interface;
-
-            try writer.print("Warning: Public key file already exists: {s}\n", .{public_key_path});
-            try stderr.writeStreamingAll(io, "Overwrite? (y/N): ");
-
-            var response_buf: [10]u8 = undefined;
-            var reader = stdin.reader(io, &response_buf);
-            const response = reader.interface.takeDelimiterExclusive('\n') catch "";
-
-            const trimmed = mem.trim(u8, response, &std.ascii.whitespace);
-            if (!mem.eql(u8, trimmed, "y") and !mem.eql(u8, trimmed, "Y")) {
-                try writer.writeAll("Aborted.\n");
-                process.exit(1);
-            }
+            try print(io, .stderr(), "Warning: Public key file already exists: {s}\n", .{public_key_path});
+            try confirmOverwrite(arena.allocator(), io);
         }
 
         var sk = try SecretKey.fromFile(arena.allocator(), sk_path.?, io);
@@ -475,16 +449,14 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         try sk.getPublicKey().toFile(io, public_key_path);
 
         if (quiet == 0) {
-            var stdout_writer = File.stdout().writer(io, &.{});
-            try stdout_writer.interface.print("Public key recreated and written to {s}\n", .{public_key_path});
+            try print(io, .stdout(), "Public key recreated and written to {s}\n", .{public_key_path});
         }
         return;
     }
 
     if (change_password_mode) {
         if (sk_path == null) {
-            var stderr_writer = File.stderr().writer(io, &.{});
-            stderr_writer.interface.writeAll("Error: Secret key path (-s) is required for changing password\n") catch {};
+            print(io, .stderr(), "Error: Secret key path (-s) is required for changing password\n", .{}) catch {};
             usage(io);
         }
 
@@ -492,20 +464,18 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
         defer arena.deinit();
 
         changePassword(arena.allocator(), io, sk_path.?) catch |err| {
-            var stderr_writer = File.stderr().writer(io, &.{});
             if (err == error.PasswordMismatch) {
-                stderr_writer.interface.writeAll("Error: Passwords don't match\n") catch {};
+                print(io, .stderr(), "Error: Passwords don't match\n", .{}) catch {};
             } else if (err == error.WrongPassword) {
-                stderr_writer.interface.writeAll("Error: Wrong password\n") catch {};
+                print(io, .stderr(), "Error: Wrong password\n", .{}) catch {};
             } else {
-                stderr_writer.interface.print("Error: {}\n", .{err}) catch {};
+                print(io, .stderr(), "Error: {}\n", .{err}) catch {};
             }
             process.exit(1);
         };
 
         if (quiet == 0) {
-            var stdout_writer = File.stdout().writer(io, &.{});
-            try stdout_writer.interface.print("Password changed for {s}\n", .{sk_path.?});
+            try print(io, .stdout(), "Password changed for {s}\n", .{sk_path.?});
         }
         return;
     }
@@ -513,14 +483,17 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     if (sign_mode) {
         if (input_path.len == 0) usage(io);
         if (sk_path == null) {
-            var stderr_writer = File.stderr().writer(io, &.{});
-            stderr_writer.interface.writeAll("Error: Secret key path is required for signing\n") catch {};
+            print(io, .stderr(), "Error: Secret key path is required for signing\n", .{}) catch {};
             usage(io);
         }
         if (output_path != null and input_path.len > 1) {
-            var stderr_writer = File.stderr().writer(io, &.{});
-            stderr_writer.interface.writeAll("Error: Cannot use -o with multiple input files\n") catch {};
+            print(io, .stderr(), "Error: Cannot use -o with multiple input files\n", .{}) catch {};
             usage(io);
+        }
+        const untrusted_comment = if (@field(res.args, "untrusted-comment")) |uc| uc else "signature from minizign secret key";
+        if (mem.findAny(u8, untrusted_comment, "\r\n") != null) {
+            print(io, .stderr(), "Error: The untrusted comment (-c) must be a single line\n", .{}) catch {};
+            process.exit(1);
         }
 
         var arena = heap.ArenaAllocator.init(gpa_allocator);
@@ -541,8 +514,6 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
             break :blk try fmt.allocPrint(arena.allocator(), "timestamp:{d}", .{timestamp});
         };
 
-        const untrusted_comment = if (@field(res.args, "untrusted-comment")) |uc| uc else "signature from minizign secret key";
-
         for (input_path) |file_path| {
             const sig_path = if (output_path) |path| path else blk: {
                 break :blk try fmt.allocPrint(arena.allocator(), "{s}.minisig", .{file_path});
@@ -550,13 +521,16 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
 
             const fd = try Dir.cwd().openFile(io, file_path, .{});
             defer fd.close(io);
-            var signature = try sk.signFile(arena.allocator(), io, fd, true, trusted_comment);
+            var signature = sk.signFile(arena.allocator(), io, fd, true, trusted_comment) catch |err| {
+                if (err != error.UnprintableCharacters) return err;
+                print(io, .stderr(), "Error: The trusted comment (-t) must be a single line of UTF-8 text, without control characters\n", .{}) catch {};
+                process.exit(1);
+            };
             defer signature.deinit();
             try signature.toFile(io, sig_path, untrusted_comment);
 
             if (quiet == 0) {
-                var stdout_writer = File.stdout().writer(io, &.{});
-                try stdout_writer.interface.print("Signature written to {s}\n", .{sig_path});
+                try print(io, .stdout(), "Signature written to {s}\n", .{sig_path});
             }
         }
         return;
@@ -574,8 +548,7 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
 
     if (res.args.convert != 0) {
         const ssh_key = pks[0].getSshKey() catch {
-            var stderr_writer = File.stderr().writer(io, &.{});
-            stderr_writer.interface.writeAll("Error: Only Ed25519 public keys can be converted to SSH format\n") catch {};
+            print(io, .stderr(), "Error: Only Ed25519 public keys can be converted to SSH format\n", .{}) catch {};
             process.exit(1);
         };
         const fd = File.stdout();
@@ -587,29 +560,31 @@ fn doit(gpa_allocator: mem.Allocator, io: Io, args: process.Args, environ: proce
     if (input_path.len == 0) {
         usage(io);
     }
+    if (input_path.len > 1) {
+        print(io, .stderr(), "Error: Only one input file can be verified at a time\n", .{}) catch {};
+        usage(io);
+    }
     const verify_input_path = input_path[0];
     var arena = heap.ArenaAllocator.init(gpa_allocator);
     defer arena.deinit();
     const sig_path = if (output_path) |path| path else try fmt.allocPrint(arena.allocator(), "{s}.minisig", .{verify_input_path});
     const sig = Signature.fromFile(arena.allocator(), sig_path, io) catch |err| {
         if (quiet == 0) {
-            var stderr_writer = File.stderr().writer(io, &.{});
             if (err == error.UnprintableCharacters) {
-                stderr_writer.interface.writeAll("Signature file contains unprintable characters\n") catch {};
+                print(io, .stderr(), "Signature file contains unprintable characters\n", .{}) catch {};
             } else {
-                stderr_writer.interface.print("Error reading signature file: {}\n", .{err}) catch {};
+                print(io, .stderr(), "Error reading signature file: {}\n", .{err}) catch {};
             }
         }
         process.exit(1);
     };
     if (verify(arena.allocator(), io, pks, verify_input_path, sig, prehash)) {
         if (quiet == 0) {
-            var stdout_writer = File.stdout().writer(io, &.{});
-            try stdout_writer.interface.print("Signature and comment signature verified\nTrusted comment: {s}\n", .{sig.trusted_comment});
+            try print(io, .stdout(), "Signature and comment signature verified\nTrusted comment: {s}\n", .{sig.trusted_comment});
         }
     } else |err| {
         if (quiet == 0) {
-            var stderr_writer = File.stderr().writer(io, &.{});
+            var stderr_writer = File.stderr().writerStreaming(io, &.{});
             const writer = &stderr_writer.interface;
 
             if (err == error.KeyIdMismatch) {

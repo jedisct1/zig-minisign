@@ -107,49 +107,34 @@ pub const Signature = struct {
         return sig;
     }
 
+    const max_file_size = 32768;
+
     pub fn fromFile(allocator: mem.Allocator, path: []const u8, io: Io) !Signature {
         const fd = try Dir.cwd().openFile(io, path, .{});
         defer fd.close(io);
         var file_reader = fd.reader(io, &.{});
-        const sig_str = try file_reader.interface.allocRemaining(allocator, .limited(32768));
+        const sig_str = try file_reader.interface.allocRemaining(allocator, .limited(max_file_size));
         defer allocator.free(sig_str);
         return Signature.decode(allocator, sig_str);
     }
 
     pub fn toFile(self: *const Signature, io: Io, path: []const u8, untrusted_comment: []const u8) !void {
-        const fd = try Dir.cwd().createFile(io, path, .{});
-        defer fd.close(io);
-
-        var buf: [4096]u8 = undefined;
-        var file_writer = fd.writer(io, &buf);
-        const writer = &file_writer.interface;
-
-        // Write untrusted comment
-        const comment_prefix = "untrusted comment: ";
-        try writer.writeAll(comment_prefix);
-        try writer.writeAll(untrusted_comment);
-        try writer.writeAll("\n");
-
-        // Write signature (base64 encoded)
+        if (mem.findAny(u8, untrusted_comment, "\r\n") != null) {
+            return error.UnprintableCharacters;
+        }
         var sig_buf: [10 + SlhDsa.Signature.encoded_length]u8 = undefined;
         const sig_bin = sig_buf[0 .. 10 + self.signature.len];
         @memcpy(sig_bin[0..2], &self.signature_algorithm);
         @memcpy(sig_bin[2..10], &self.key_id);
         @memcpy(sig_bin[10..], self.signature);
-        try writer.print("{b64}\n", .{sig_bin});
 
-        // Write trusted comment
-        const trusted_prefix = "trusted comment: ";
-        try writer.writeAll(trusted_prefix);
-        try writer.writeAll(self.trusted_comment);
-        try writer.writeAll("\n");
-
-        // Write global signature (base64 encoded)
+        var buf: [max_file_size]u8 = undefined;
+        var writer: Io.Writer = .fixed(&buf);
+        writer.print("untrusted comment: {s}\n{b64}\ntrusted comment: {s}\n", .{ untrusted_comment, sig_bin, self.trusted_comment }) catch return error.FileTooBig;
         if (self.global_signature) |global_signature| {
-            try writer.print("{b64}\n", .{&global_signature});
+            writer.print("{b64}\n", .{&global_signature}) catch return error.FileTooBig;
         }
-
-        try writer.flush();
+        try Dir.cwd().writeFile(io, .{ .sub_path = path, .data = writer.buffered() });
     }
 };
 
@@ -182,7 +167,8 @@ pub const PublicKey = struct {
     }
 
     pub fn decodeFromSsh(pks: []PublicKey, lines: []const u8) ![]PublicKey {
-        var lines_it = mem.tokenizeScalar(u8, lines, '\n');
+        if (pks.len == 0) return error.NoSpaceLeft;
+        var lines_it = mem.tokenizeAny(u8, lines, "\r\n");
         var i: usize = 0;
         while (lines_it.next()) |line| {
             var pk = PublicKey{ .signature_algorithm = "Ed".*, .key_id = @splat(0), .key = undefined };
@@ -219,6 +205,7 @@ pub const PublicKey = struct {
     }
 
     pub fn decode(pks: []PublicKey, lines_str: []const u8) ![]PublicKey {
+        if (pks.len == 0) return error.NoSpaceLeft;
         if (decodeFromSsh(pks, lines_str)) |pks_| return pks_ else |_| {}
 
         var it = mem.tokenizeScalar(u8, lines_str, '\n');
@@ -442,6 +429,7 @@ pub const SecretKey = struct {
             if (is_slh_dsa and !crypto.timing_safe.eql([32]u8, computeChecksum(&sk.signature_algorithm, &sk.key_id, &sk.secret_key), sk.checksum)) {
                 return error.InvalidChecksum;
             }
+            try checkKeyPair(&sk.signature_algorithm, &sk.secret_key);
         } else if (!mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
             return error.UnsupportedKdfAlgorithm;
         }
@@ -466,6 +454,12 @@ pub const SecretKey = struct {
         return hasher.finalResult();
     }
 
+    fn checkKeyPair(signature_algorithm: *const [2]u8, secret_key: *const [64]u8) !void {
+        if (!mem.eql(u8, signature_algorithm, "Ed")) return;
+        const keypair = try Ed25519.KeyPair.generateDeterministic(secret_key[0..32].*);
+        if (!mem.eql(u8, &keypair.secret_key.toBytes(), secret_key)) return error.KeyMismatch;
+    }
+
     fn xorData(self: *SecretKey, stream: []const u8) void {
         var data: [104]u8 = undefined;
         @memcpy(data[0..8], &self.key_id);
@@ -486,7 +480,9 @@ pub const SecretKey = struct {
         var stream: [104]u8 = undefined;
         defer crypto.secureZero(u8, &stream);
 
-        const params = crypto.pwhash.scrypt.Params.fromLimits(self.kdf_opslimit, @intCast(self.kdf_memlimit));
+        const memlimit = math.cast(usize, self.kdf_memlimit) orelse return error.WeakParameters;
+        if (memlimit < 1024) return error.WeakParameters;
+        const params = crypto.pwhash.scrypt.Params.fromLimits(self.kdf_opslimit, memlimit);
         try crypto.pwhash.scrypt.kdf(allocator, &stream, password, &self.kdf_salt, params);
 
         var decrypted_key_id = self.key_id;
@@ -504,6 +500,7 @@ pub const SecretKey = struct {
         if (!crypto.timing_safe.eql([32]u8, computed_checksum, decrypted_checksum)) {
             return error.WrongPassword;
         }
+        try checkKeyPair(&self.signature_algorithm, &decrypted_secret_key);
 
         self.key_id = decrypted_key_id;
         self.secret_key = decrypted_secret_key;
@@ -520,6 +517,8 @@ pub const SecretKey = struct {
         trusted_comment: []const u8,
     ) !Signature {
         if (!prehash) return error.LegacySigningNotImplemented;
+        if (!mem.eql(u8, &self.kdf_algorithm, "\x00\x00")) return error.SecretKeyEncrypted;
+        if (!isPrintable(trusted_comment)) return error.UnprintableCharacters;
 
         if (mem.eql(u8, &self.signature_algorithm, "SL")) {
             var hasher = Sha256.init(.{});
@@ -706,6 +705,25 @@ test "sign and verify a file" {
             try testing.expectError(error.SignatureVerificationFailed, pk.verifyFile(testing.allocator, testing.io, fd, sig, true));
         }
     }
+
+    var sk = try SecretKey.generate(testing.allocator, testing.io, .Ed25519);
+    defer sk.deinit();
+    var signed = try sk.signFile(testing.allocator, testing.io, fd, true, "");
+    defer signed.deinit();
+    const huge_comment: [Signature.max_file_size]u8 = @splat('a');
+    try testing.expectError(error.UnprintableCharacters, signed.toFile(testing.io, sig_path, "bad\ncomment"));
+    try testing.expectError(error.FileTooBig, signed.toFile(testing.io, sig_path, &huge_comment));
+
+    // The signature that was already there must still be readable.
+    var previous = try Signature.fromFile(testing.allocator, sig_path, testing.io);
+    previous.deinit();
+
+    try testing.expectError(error.UnprintableCharacters, sk.signFile(testing.allocator, testing.io, fd, true, "bad\ncomment"));
+    sk.secret_key[32] ^= 1;
+    try sk.toFile(testing.io, sig_path);
+    try testing.expectError(error.KeyMismatch, SecretKey.fromFile(testing.allocator, sig_path, testing.io));
+    sk.kdf_algorithm = "Sc".*;
+    try testing.expectError(error.SecretKeyEncrypted, sk.signFile(testing.allocator, testing.io, fd, true, ""));
 }
 
 test "SSH encoding" {
@@ -713,6 +731,11 @@ test "SSH encoding" {
     const ssh_key = try pk.getSshKey();
     var pks: [2]PublicKey = undefined;
     try testing.expectEqualSlices(PublicKey, &.{ pk, pk }, try PublicKey.decode(&pks, &(ssh_key ++ ssh_key)));
+    try testing.expectError(error.NoSpaceLeft, PublicKey.decode(&.{}, &ssh_key));
+
+    const pk_without_id = PublicKey{ .signature_algorithm = "Ed".*, .key_id = @splat(0), .key = pk.key };
+    const crlf_key = "\r\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB\r\n\r\n";
+    try testing.expectEqualSlices(PublicKey, &.{pk_without_id}, try PublicKey.decodeFromSsh(&pks, crlf_key));
 }
 
 test "change the password of a key made by minisign" {
@@ -726,6 +749,13 @@ test "change the password of a key made by minisign" {
         try sk.decrypt(testing.allocator, password);
         try testing.expectEqual(secret_key, sk.secret_key);
     }
+
+    sk.secret_key[32] ^= 1;
+    try sk.encrypt(testing.allocator, testing.io, "new");
+    try testing.expectError(error.KeyMismatch, sk.decrypt(testing.allocator, "new"));
+
+    sk.kdf_memlimit = 0;
+    try testing.expectError(error.WeakParameters, sk.decrypt(testing.allocator, "new"));
 }
 
 test "the algorithms of the key and the signature must match" {
