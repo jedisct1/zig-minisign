@@ -63,7 +63,7 @@ pub const Signature = struct {
         const untrusted_comment = try allocator.dupe(u8, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
         var bin1: [74]u8 = undefined;
         try decodeBase64(&bin1, mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n"));
-        const trusted_comment_line = mem.trim(u8, it.next() orelse return error.InvalidEncoding, " \t\r\n");
+        const trusted_comment_line = mem.trimEnd(u8, mem.trimStart(u8, it.next() orelse return error.InvalidEncoding, " \t"), "\r");
         if (!mem.startsWith(u8, trusted_comment_line, "trusted comment: ")) {
             return error.InvalidEncoding;
         }
@@ -646,7 +646,7 @@ test "sign and verify a file" {
     defer sk.deinit();
     const pk = sk.getPublicKey();
 
-    for ([_][]const u8{"comment"}) |trusted_comment| {
+    for ([_][]const u8{ "", "comment \t" }) |trusted_comment| {
         var signed = try sk.signFile(testing.allocator, testing.io, fd, true, trusted_comment);
         defer signed.deinit();
         try signed.toFile(testing.io, sig_path, "");
