@@ -1,4 +1,3 @@
-const clap = @import("clap");
 const std = @import("std");
 const base64 = std.base64;
 const crypto = std.crypto;
@@ -14,6 +13,7 @@ const Blake2b512 = crypto.hash.blake2.Blake2b512;
 const Ed25519 = crypto.sign.Ed25519;
 const Endian = std.builtin.Endian;
 
+const Args = @import("Args.zig");
 const lib = @import("minizign");
 const PublicKey = lib.PublicKey;
 const Signature = lib.Signature;
@@ -237,37 +237,6 @@ fn getPasswordWithPrompt(allocator: mem.Allocator, io: Io, prompt: []const u8) !
 
 const build_options = @import("build_options");
 
-const params = clap.parseParamsComptime(
-    \\ -h, --help                       Display this help and exit
-    \\ -v, --version                    Display version and exit
-    \\ -p, --publickey-path <PATH>      Public key path to a file
-    \\ -P, --publickey <STRING>         Public key, as a BASE64-encoded string
-    \\ -s, --secretkey-path <PATH>      Secret key path to a file
-    \\ -l, --legacy                     Accept legacy signatures
-    \\ -m, --input <PATH>...            Input file(s)
-    \\ -o, --output <PATH>              Output file (signature)
-    \\ -q, --quiet                      Quiet mode
-    \\ -V, --verify                     Verify
-    \\ -S, --sign                       Sign
-    \\ -G, --generate                   Generate a new key pair
-    \\ -E, --ed25519                    Use Ed25519 instead of SLH-DSA (with -G, -S, -R or -K)
-    \\ -R, --recreate                   Recreate public key from secret key
-    \\ -K, --change-password            Change secret key password
-    \\ -C, --convert                    Convert the given public key to SSH format
-    \\ -t, --trusted-comment <STRING>   Trusted comment
-    \\ -c, --untrusted-comment <STRING> Untrusted comment
-);
-
-fn usage(io: Io) noreturn {
-    var buf: [1024]u8 = undefined;
-    var stderr_writer = File.stderr().writerStreaming(io, &buf);
-    const stderr = &stderr_writer.interface;
-    stderr.writeAll("Usage:\n") catch unreachable;
-    clap.help(stderr, clap.Help, &params, .{}) catch unreachable;
-    stderr.flush() catch unreachable;
-    process.exit(1);
-}
-
 fn getAppDataDir(arena: mem.Allocator, environ: *const process.Environ.Map, appname: []const u8) !?[]const u8 {
     switch (@import("builtin").os.tag) {
         .wasi => {},
@@ -332,48 +301,26 @@ pub fn main(init: process.Init) !void {
         process.exit(1);
     };
 
-    var res = clap.parse(clap.Help, &params, .{
-        .PATH = clap.parsers.string,
-        .STRING = clap.parsers.string,
-    }, init.minimal.args, .{
-        .allocator = gpa_allocator,
-    }) catch |err| {
-        print(io, .stderr(), "Error parsing arguments: {s}\n", .{@errorName(err)}) catch {};
-        usage(io);
-    };
-    defer res.deinit();
-
-    if (res.args.help != 0) usage(io);
-    if (res.args.version != 0) {
+    const args = try Args.parse(init.arena.allocator(), io, init.minimal.args);
+    if (args.help) Args.usage(io);
+    if (args.version) {
         print(io, .stdout(), "minizign {s}\n", .{build_options.version}) catch {};
         process.exit(0);
     }
-    const quiet = res.args.quiet;
-    const prehash: ?bool = if (res.args.legacy != 0) null else true;
-    const pk_b64 = res.args.publickey;
-    const pk_path = @field(res.args, "publickey-path");
-    const sk_path_arg = @field(res.args, "secretkey-path");
-    const input_path = res.args.input;
-    const output_path = res.args.output;
-    const sign_mode = res.args.sign != 0;
-    const generate_mode = res.args.generate != 0;
-    const recreate_mode = res.args.recreate != 0;
-    const change_password_mode = @field(res.args, "change-password") != 0;
+    const prehash: ?bool = if (args.legacy) null else true;
+    const input_paths = args.input.items;
 
-    const algorithm: ?SecretKey.Algorithm = if (res.args.ed25519 != 0) .Ed25519 else if (generate_mode) .SlhDsa else null;
-    const sk_path = sk_path_arg orelse try getDefaultSecretKeyPath(init.arena.allocator(), io, init.environ_map, algorithm);
+    const algorithm: ?SecretKey.Algorithm = if (args.ed25519) .Ed25519 else if (args.generate) .SlhDsa else null;
+    const sk_path = args.secret_key_path orelse try getDefaultSecretKeyPath(init.arena.allocator(), io, init.environ_map, algorithm);
 
     // Handle key generation mode
-    if (generate_mode) {
-        if (sk_path == null) {
-            print(io, .stderr(), "Error: Secret key path (-s) is required for key generation\n", .{}) catch {};
-            usage(io);
-        }
+    if (args.generate) {
+        if (sk_path == null) Args.fatal(io, "Secret key path (-s) is required for key generation", .{});
 
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        const public_key_path = pk_path orelse try getDefaultPublicKeyPath(arena.allocator(), sk_path.?);
+        const public_key_path = args.public_key_path orelse try getDefaultPublicKeyPath(arena.allocator(), sk_path.?);
 
         const sk_exists = exists(io, sk_path.?);
         const pk_exists = exists(io, public_key_path);
@@ -394,33 +341,29 @@ pub fn main(init: process.Init) !void {
 
         const pwd = if (password.len > 0) password else null;
 
-        if (sk_path_arg == null) {
+        if (args.secret_key_path == null) {
             const dir = try Dir.cwd().createDirPathOpen(io, Dir.path.dirname(sk_path.?) orelse ".", .{});
             dir.close(io);
         }
         try generate(arena.allocator(), io, algorithm.?, sk_path.?, public_key_path, pwd);
 
-        if (quiet == 0) {
+        if (!args.quiet) {
             try print(io, .stdout(), "Secret key written to {s}\nPublic key written to {s}\n", .{ sk_path.?, public_key_path });
         }
         return;
     }
 
-    if (res.args.ed25519 != 0 and (sk_path_arg != null or !(sign_mode or recreate_mode or change_password_mode))) {
-        print(io, .stderr(), "Error: -E can only be used with -G, or with -S, -R and -K to use your default Ed25519 key instead of -s\n", .{}) catch {};
-        usage(io);
+    if (args.ed25519 and (args.secret_key_path != null or !(args.sign or args.recreate or args.change_password))) {
+        Args.fatal(io, "-E can only be used with -G, or with -S, -R and -K to use your default Ed25519 key instead of -s", .{});
     }
 
-    if (recreate_mode) {
-        if (sk_path == null) {
-            print(io, .stderr(), "Error: Secret key path (-s) is required for recreating public key\n", .{}) catch {};
-            usage(io);
-        }
+    if (args.recreate) {
+        if (sk_path == null) Args.fatal(io, "Secret key path (-s) is required for recreating public key", .{});
 
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        const public_key_path = pk_path orelse try getDefaultPublicKeyPath(arena.allocator(), sk_path.?);
+        const public_key_path = args.public_key_path orelse try getDefaultPublicKeyPath(arena.allocator(), sk_path.?);
 
         if (exists(io, public_key_path)) {
             try print(io, .stderr(), "Warning: Public key file already exists: {s}\n", .{public_key_path});
@@ -432,17 +375,14 @@ pub fn main(init: process.Init) !void {
 
         try sk.getPublicKey().toFile(io, public_key_path);
 
-        if (quiet == 0) {
+        if (!args.quiet) {
             try print(io, .stdout(), "Public key recreated and written to {s}\n", .{public_key_path});
         }
         return;
     }
 
-    if (change_password_mode) {
-        if (sk_path == null) {
-            print(io, .stderr(), "Error: Secret key path (-s) is required for changing password\n", .{}) catch {};
-            usage(io);
-        }
+    if (args.change_password) {
+        if (sk_path == null) Args.fatal(io, "Secret key path (-s) is required for changing password", .{});
 
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
@@ -458,24 +398,17 @@ pub fn main(init: process.Init) !void {
             process.exit(1);
         };
 
-        if (quiet == 0) {
+        if (!args.quiet) {
             try print(io, .stdout(), "Password changed for {s}\n", .{sk_path.?});
         }
         return;
     }
 
-    if (sign_mode) {
-        if (input_path.len == 0) usage(io);
-        if (sk_path == null) {
-            print(io, .stderr(), "Error: Secret key path is required for signing\n", .{}) catch {};
-            usage(io);
-        }
-        if (output_path != null and input_path.len > 1) {
-            print(io, .stderr(), "Error: Cannot use -o with multiple input files\n", .{}) catch {};
-            usage(io);
-        }
-        const untrusted_comment_arg = @field(res.args, "untrusted-comment");
-        if (mem.findAny(u8, untrusted_comment_arg orelse "", "\r\n") != null) {
+    if (args.sign) {
+        if (input_paths.len == 0) Args.usage(io);
+        if (sk_path == null) Args.fatal(io, "Secret key path is required for signing", .{});
+        if (args.output != null and input_paths.len > 1) Args.fatal(io, "Cannot use -o with multiple input files", .{});
+        if (mem.findAny(u8, args.untrusted_comment orelse "", "\r\n") != null) {
             print(io, .stderr(), "Error: The untrusted comment (-c) must be a single line\n", .{}) catch {};
             process.exit(1);
         }
@@ -487,16 +420,16 @@ pub fn main(init: process.Init) !void {
         defer sk.deinit();
 
         const pk = sk.getPublicKey();
-        const untrusted_comment = untrusted_comment_arg orelse
+        const untrusted_comment = args.untrusted_comment orelse
             if (pk.isSlhDsa()) "signature from minisign2 secret key" else "signature from minizign secret key";
-        const trusted_comment = if (@field(res.args, "trusted-comment")) |tc| tc else blk: {
+        const trusted_comment = args.trusted_comment orelse blk: {
             const now = Io.Clock.Timestamp.now(io, .real);
             const timestamp = now.raw.toSeconds();
             break :blk try fmt.allocPrint(arena.allocator(), "timestamp:{d}", .{timestamp});
         };
 
-        for (input_path) |file_path| {
-            const sig_path = output_path orelse try getDefaultSignaturePath(arena.allocator(), file_path, pk);
+        for (input_paths) |file_path| {
+            const sig_path = args.output orelse try getDefaultSignaturePath(arena.allocator(), file_path, pk);
 
             const fd = try Dir.cwd().openFile(io, file_path, .{});
             defer fd.close(io);
@@ -508,7 +441,7 @@ pub fn main(init: process.Init) !void {
             defer signature.deinit();
             try signature.toFile(io, sig_path, untrusted_comment);
 
-            if (quiet == 0) {
+            if (!args.quiet) {
                 try print(io, .stdout(), "Signature written to {s}\n", .{sig_path});
             }
         }
@@ -516,20 +449,20 @@ pub fn main(init: process.Init) !void {
     }
 
     // Handle conversion mode
-    if (pk_path == null and pk_b64 == null) {
-        usage(io);
+    if (args.public_key_path == null and args.public_key == null) {
+        Args.usage(io);
     }
     var pks_buf: [128]PublicKey = undefined;
-    const pks = if (pk_b64) |b64| blk: {
+    const pks = if (args.public_key) |b64| blk: {
         pks_buf[0] = try PublicKey.decodeFromBase64(b64);
         break :blk pks_buf[0..1];
-    } else PublicKey.fromFile(gpa_allocator, &pks_buf, pk_path.?, io) catch |err| {
+    } else PublicKey.fromFile(gpa_allocator, &pks_buf, args.public_key_path.?, io) catch |err| {
         if (err != error.MixedAlgorithms) return err;
-        print(io, .stderr(), "Error: {s} has both Ed25519 and SLH-DSA keys, put them in separate files\n", .{pk_path.?}) catch {};
+        print(io, .stderr(), "Error: {s} has both Ed25519 and SLH-DSA keys, put them in separate files\n", .{args.public_key_path.?}) catch {};
         process.exit(1);
     };
 
-    if (res.args.convert != 0) {
+    if (args.convert) {
         for (pks) |pk| {
             const ssh_key = pk.getSshKey() catch {
                 print(io, .stderr(), "Error: Only Ed25519 public keys can be converted to SSH format\n", .{}) catch {};
@@ -541,19 +474,16 @@ pub fn main(init: process.Init) !void {
     }
 
     // Handle verification mode
-    if (input_path.len == 0) {
-        usage(io);
+    if (input_paths.len == 0) {
+        Args.usage(io);
     }
-    if (input_path.len > 1) {
-        print(io, .stderr(), "Error: Only one input file can be verified at a time\n", .{}) catch {};
-        usage(io);
-    }
-    const verify_input_path = input_path[0];
+    if (input_paths.len > 1) Args.fatal(io, "Only one input file can be verified at a time", .{});
+    const verify_input_path = input_paths[0];
     var arena = heap.ArenaAllocator.init(gpa_allocator);
     defer arena.deinit();
-    const sig_path = output_path orelse try getDefaultSignaturePath(arena.allocator(), verify_input_path, pks[0]);
+    const sig_path = args.output orelse try getDefaultSignaturePath(arena.allocator(), verify_input_path, pks[0]);
     const sig = Signature.fromFile(arena.allocator(), sig_path, io) catch |err| {
-        if (quiet == 0) {
+        if (!args.quiet) {
             if (err == error.UnprintableCharacters) {
                 print(io, .stderr(), "Signature file contains unprintable characters\n", .{}) catch {};
             } else {
@@ -563,11 +493,11 @@ pub fn main(init: process.Init) !void {
         process.exit(1);
     };
     if (verify(arena.allocator(), io, pks, verify_input_path, sig, prehash)) {
-        if (quiet == 0) {
+        if (!args.quiet) {
             try print(io, .stdout(), "Signature and comment signature verified\nTrusted comment: {s}\n", .{sig.trusted_comment});
         }
     } else |err| {
-        if (quiet == 0) {
+        if (!args.quiet) {
             var stderr_writer = File.stderr().writerStreaming(io, &.{});
             const writer = &stderr_writer.interface;
 

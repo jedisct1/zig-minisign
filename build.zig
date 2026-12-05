@@ -33,12 +33,7 @@ pub fn build(b: *std.Build) void {
         "do not build the command line tool",
     ) orelse false;
 
-    if (!no_cli and !is_freestanding) cli: {
-        const clap = b.lazyDependency("clap", .{
-            .target = target,
-            .optimize = optimize,
-        }) orelse break :cli;
-
+    if (!no_cli and !is_freestanding) {
         // Build minzign cli
         const exe = b.addExecutable(.{
             .name = "minizign",
@@ -53,7 +48,6 @@ pub fn build(b: *std.Build) void {
         options.addOption([]const u8, "version", @import("build.zig.zon").version);
 
         exe.root_module.addImport("minizign", minizign_module);
-        exe.root_module.addImport("clap", clap.module("clap"));
         exe.root_module.addOptions("build_options", options);
 
         b.installArtifact(exe);
