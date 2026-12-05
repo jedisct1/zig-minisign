@@ -108,6 +108,8 @@ pub const Signature = struct {
     }
 
     const max_file_size = 32768;
+    pub const max_untrusted_comment_len = 1002;
+    pub const max_trusted_comment_len = 8172;
 
     pub fn fromFile(allocator: mem.Allocator, path: []const u8, io: Io) !Signature {
         const sig_str = try Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_size));
@@ -119,6 +121,7 @@ pub const Signature = struct {
         if (mem.findAny(u8, untrusted_comment, "\r\n") != null) {
             return error.UnprintableCharacters;
         }
+        if (untrusted_comment.len > max_untrusted_comment_len) return error.CommentTooLong;
         var sig_buf: [10 + SlhDsa.Signature.encoded_length]u8 = undefined;
         const sig_bin = sig_buf[0 .. 10 + self.signature.len];
         @memcpy(sig_bin[0..2], &self.signature_algorithm);
@@ -516,6 +519,7 @@ pub const SecretKey = struct {
         if (!prehash) return error.LegacySigningNotImplemented;
         if (!mem.eql(u8, &self.kdf_algorithm, "\x00\x00")) return error.SecretKeyEncrypted;
         if (!isPrintable(trusted_comment)) return error.UnprintableCharacters;
+        if (trusted_comment.len > Signature.max_trusted_comment_len) return error.CommentTooLong;
 
         if (mem.eql(u8, &self.signature_algorithm, "SL")) {
             var hasher = Sha256.init(.{});
@@ -712,13 +716,14 @@ test "sign and verify a file" {
     defer signed.deinit();
     const huge_comment: [Signature.max_file_size]u8 = @splat('a');
     try testing.expectError(error.UnprintableCharacters, signed.toFile(testing.io, sig_path, "bad\ncomment"));
-    try testing.expectError(error.FileTooBig, signed.toFile(testing.io, sig_path, &huge_comment));
+    try testing.expectError(error.CommentTooLong, signed.toFile(testing.io, sig_path, &huge_comment));
 
     // The signature that was already there must still be readable.
     var previous = try Signature.fromFile(testing.allocator, sig_path, testing.io);
     previous.deinit();
 
     try testing.expectError(error.UnprintableCharacters, sk.signFile(testing.allocator, testing.io, fd, true, "bad\ncomment"));
+    try testing.expectError(error.CommentTooLong, sk.signFile(testing.allocator, testing.io, fd, true, &huge_comment));
     sk.secret_key[32] ^= 1;
     try sk.toFile(testing.io, sig_path);
     try testing.expectError(error.KeyMismatch, SecretKey.fromFile(testing.allocator, sig_path, testing.io));

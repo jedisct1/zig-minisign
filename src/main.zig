@@ -408,9 +408,11 @@ pub fn main(init: process.Init) !void {
         if (input_paths.len == 0) Args.usage(io);
         if (sk_path == null) Args.fatal(io, "Secret key path is required for signing", .{});
         if (args.output != null and input_paths.len > 1) Args.fatal(io, "Cannot use -o with multiple input files", .{});
-        if (mem.findAny(u8, args.untrusted_comment orelse "", "\r\n") != null) {
-            print(io, .stderr(), "Error: The untrusted comment (-c) must be a single line\n", .{}) catch {};
-            process.exit(1);
+        if (args.untrusted_comment) |comment| {
+            if (mem.findAny(u8, comment, "\r\n") != null or comment.len > Signature.max_untrusted_comment_len) {
+                print(io, .stderr(), "Error: The untrusted comment (-c) must be a single line of up to {d} bytes\n", .{Signature.max_untrusted_comment_len}) catch {};
+                process.exit(1);
+            }
         }
 
         var arena = heap.ArenaAllocator.init(gpa_allocator);
@@ -434,8 +436,11 @@ pub fn main(init: process.Init) !void {
             const fd = try Dir.cwd().openFile(io, file_path, .{});
             defer fd.close(io);
             var signature = sk.signFile(arena.allocator(), io, fd, true, trusted_comment) catch |err| {
-                if (err != error.UnprintableCharacters) return err;
-                print(io, .stderr(), "Error: The trusted comment (-t) must be a single line of UTF-8 text, without control characters\n", .{}) catch {};
+                switch (err) {
+                    error.UnprintableCharacters => print(io, .stderr(), "Error: The trusted comment (-t) must be a single line of UTF-8 text, without control characters\n", .{}) catch {},
+                    error.CommentTooLong => print(io, .stderr(), "Error: The trusted comment (-t) can't be longer than {d} bytes\n", .{Signature.max_trusted_comment_len}) catch {},
+                    else => return err,
+                }
                 process.exit(1);
             };
             defer signature.deinit();
