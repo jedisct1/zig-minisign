@@ -346,10 +346,10 @@ pub const Verifier = struct {
 
                 prehash.final(&digest);
 
-                try Ed25519.Signature.fromBytes(self.sig.signature[0..64].*).verify(&digest, try .fromBytes(self.pk.key));
+                try Ed25519.Signature.fromBytes(self.sig.signature[0..64].*).verifyStrict(&digest, try .fromBytes(self.pk.key));
             },
             .Legacy => |*legacy| {
-                try legacy.verify();
+                try legacy.verifyStrict();
             },
             .SlhDsa => |*sha256| {
                 const message = try mem.concat(allocator, u8, &.{ &sha256.finalResult(), self.sig.trusted_comment });
@@ -363,7 +363,7 @@ pub const Verifier = struct {
         const global_signature = self.sig.global_signature orelse return error.SignatureVerificationFailed;
         const global = try mem.concat(allocator, u8, &.{ self.sig.signature, self.sig.trusted_comment });
         defer allocator.free(global);
-        try Ed25519.Signature.fromBytes(global_signature).verify(global, try .fromBytes(self.pk.key));
+        try Ed25519.Signature.fromBytes(global_signature).verifyStrict(global, try .fromBytes(self.pk.key));
     }
 };
 
