@@ -250,8 +250,10 @@ fn getAppDataDir(arena: mem.Allocator, environ: *const process.Environ.Map, appn
     return null;
 }
 
+/// A broken symlink or a file we can't read still counts.
+/// It must be reported, not silently skipped or overwritten.
 fn exists(io: Io, path: []const u8) bool {
-    Dir.cwd().access(io, path, .{}) catch return false;
+    _ = Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| return err != error.FileNotFound;
     return true;
 }
 
