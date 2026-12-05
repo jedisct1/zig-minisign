@@ -264,23 +264,31 @@ fn getSecretKeyName(algorithm: SecretKey.Algorithm) []const u8 {
     };
 }
 
-fn getDefaultKeyDir(arena: mem.Allocator, io: Io, environ: *const process.Environ.Map) !?[]const u8 {
-    if (environ.get("MINISIGN_CONFIG_DIR")) |dir| return dir;
-    if (environ.get("HOME")) |home| {
-        const dir = try Dir.path.join(arena, &.{ home, ".minisign" });
-        for (std.enums.values(SecretKey.Algorithm)) |algorithm| {
-            if (exists(io, try Dir.path.join(arena, &.{ dir, getSecretKeyName(algorithm) }))) return dir;
+/// Uses the SLH-DSA key if there is one, unless you ask for a specific algorithm.
+fn getDefaultSecretKeyPath(
+    arena: mem.Allocator,
+    io: Io,
+    environ: *const process.Environ.Map,
+    wanted_algorithm: ?SecretKey.Algorithm,
+    is_new: bool,
+) !?[]const u8 {
+    // New keys go to the first directory, but version 0.2.0 may have left some in the second one.
+    var dirs: [2]?[]const u8 = .{ environ.get("MINISIGN_CONFIG_DIR"), null };
+    if (dirs[0] == null) {
+        const app_data_dir = try getAppDataDir(arena, environ, "minisign");
+        const home = environ.get("HOME") orelse environ.get("USERPROFILE");
+        dirs = if (home) |home_dir| .{ try Dir.path.join(arena, &.{ home_dir, ".minisign" }), app_data_dir } else .{ app_data_dir, null };
+    }
+    if (!is_new) {
+        for ([_]SecretKey.Algorithm{ .SlhDsa, .Ed25519 }) |algorithm| {
+            if (wanted_algorithm != null and algorithm != wanted_algorithm) continue;
+            for (dirs) |dir| {
+                const path = try Dir.path.join(arena, &.{ dir orelse continue, getSecretKeyName(algorithm) });
+                if (exists(io, path)) return path;
+            }
         }
     }
-    return getAppDataDir(arena, environ, "minisign");
-}
-
-/// Uses the SLH-DSA key if there is one, unless you ask for a specific algorithm.
-fn getDefaultSecretKeyPath(arena: mem.Allocator, io: Io, environ: *const process.Environ.Map, wanted_algorithm: ?SecretKey.Algorithm) !?[]const u8 {
-    const dir = try getDefaultKeyDir(arena, io, environ) orelse return null;
-    const path = try Dir.path.join(arena, &.{ dir, getSecretKeyName(wanted_algorithm orelse .SlhDsa) });
-    if (wanted_algorithm != null or exists(io, path)) return path;
-    return try Dir.path.join(arena, &.{ dir, getSecretKeyName(.Ed25519) });
+    return try Dir.path.join(arena, &.{ dirs[0] orelse return null, getSecretKeyName(wanted_algorithm orelse .SlhDsa) });
 }
 
 fn getDefaultPublicKeyPath(allocator: mem.Allocator, sk_path: []const u8) ![]u8 {
@@ -313,7 +321,7 @@ pub fn main(init: process.Init) !void {
     const input_paths = args.input.items;
 
     const algorithm: ?SecretKey.Algorithm = if (args.ed25519) .Ed25519 else if (args.generate) .SlhDsa else null;
-    const sk_path = args.secret_key_path orelse try getDefaultSecretKeyPath(init.arena.allocator(), io, init.environ_map, algorithm);
+    const sk_path = args.secret_key_path orelse try getDefaultSecretKeyPath(init.arena.allocator(), io, init.environ_map, algorithm, args.generate);
 
     // Handle key generation mode
     if (args.generate) {
