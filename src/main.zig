@@ -61,13 +61,17 @@ fn generate(allocator: mem.Allocator, io: Io, algorithm: SecretKey.Algorithm, sk
     try pk.toFile(io, pk_path);
 }
 
-fn loadSecretKey(allocator: mem.Allocator, io: Io, path: []const u8, prompt: []const u8) !SecretKey {
+fn loadSecretKey(allocator: mem.Allocator, io: Io, path: []const u8, ed25519_only: bool, prompt: []const u8) !SecretKey {
     var sk = SecretKey.fromFile(allocator, path, io) catch |err| {
         if (err != error.FileNotFound) return err;
         print(io, .stderr(), "Error: No secret key at {s}\n", .{path}) catch {};
         process.exit(1);
     };
     errdefer sk.deinit();
+    if (ed25519_only and sk.getPublicKey().isSlhDsa()) {
+        print(io, .stderr(), "Error: -E needs an Ed25519 key, but {s} is an SLH-DSA key\n", .{path}) catch {};
+        process.exit(1);
+    }
 
     if (mem.eql(u8, &sk.kdf_algorithm, "Sc")) {
         const password = try getPasswordWithPrompt(allocator, io, prompt);
@@ -77,8 +81,8 @@ fn loadSecretKey(allocator: mem.Allocator, io: Io, path: []const u8, prompt: []c
     return sk;
 }
 
-fn changePassword(allocator: mem.Allocator, io: Io, sk_path: []const u8) !void {
-    var sk = try loadSecretKey(allocator, io, sk_path, "Current password: ");
+fn changePassword(allocator: mem.Allocator, io: Io, sk_path: []const u8, ed25519_only: bool) !void {
+    var sk = try loadSecretKey(allocator, io, sk_path, ed25519_only, "Current password: ");
     defer sk.deinit();
 
     const new_password = try getPasswordWithPrompt(allocator, io, "New password (empty for unencrypted): ");
@@ -380,7 +384,7 @@ pub fn main(init: process.Init) !void {
             try confirmOverwrite(arena.allocator(), io);
         }
 
-        var sk = try loadSecretKey(arena.allocator(), io, sk_path.?, "Password: ");
+        var sk = try loadSecretKey(arena.allocator(), io, sk_path.?, args.ed25519, "Password: ");
         defer sk.deinit();
 
         try sk.getPublicKey().toFile(io, public_key_path);
@@ -397,7 +401,7 @@ pub fn main(init: process.Init) !void {
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        changePassword(arena.allocator(), io, sk_path.?) catch |err| {
+        changePassword(arena.allocator(), io, sk_path.?, args.ed25519) catch |err| {
             if (err == error.PasswordMismatch) {
                 print(io, .stderr(), "Error: Passwords don't match\n", .{}) catch {};
             } else if (err == error.WrongPassword) {
@@ -428,7 +432,7 @@ pub fn main(init: process.Init) !void {
         var arena = heap.ArenaAllocator.init(gpa_allocator);
         defer arena.deinit();
 
-        var sk = try loadSecretKey(arena.allocator(), io, sk_path.?, "Password: ");
+        var sk = try loadSecretKey(arena.allocator(), io, sk_path.?, args.ed25519, "Password: ");
         defer sk.deinit();
 
         const pk = sk.getPublicKey();
