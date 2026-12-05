@@ -235,6 +235,19 @@ else
     log_fail "The key can't be used any more"
 fi
 
+log_test "Command-line options"
+if {
+    $MINIZIGN -qVm "$TEST_DIR/test.txt" -p"$KEY.pub" &&
+    $MINIZIGN --verify --quiet --input="$TEST_DIR/test.txt" --publickey-path "$KEY.pub" &&
+    ! $MINIZIGN -V -q -q -m "$TEST_DIR/test.txt" -p "$KEY.pub" &&
+    ! $MINIZIGN -V -m "$TEST_DIR/test.txt" -p "$KEY.pub" extra &&
+    ! $MINIZIGN -V -m "$TEST_DIR/test.txt" -p
+} >/dev/null 2>&1; then
+    log_pass
+else
+    log_fail "Options are not parsed as expected"
+fi
+
 # Summary
 echo ""
 echo "=== Test Summary ==="
