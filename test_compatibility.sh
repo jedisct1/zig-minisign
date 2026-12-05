@@ -69,7 +69,7 @@ setup
 
 # Test 1: Generate with minisign, sign with minisign, verify with minizign
 log_test "Generate(C) → Sign(C) → Verify(Zig)"
-printf "\n\n" | $MINISIGN -G -p "$TEST_DIR/test1.pub" -s "$TEST_DIR/test1.key" >/dev/null 2>&1
+printf "\n\n" | $MINISIGN -G -E -p "$TEST_DIR/test1.pub" -s "$TEST_DIR/test1.key" >/dev/null 2>&1
 printf "\n" | $MINISIGN -S -s "$TEST_DIR/test1.key" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test1.txt.minisig" >/dev/null 2>&1
 if $MINIZIGN -V -p "$TEST_DIR/test1.pub" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test1.txt.minisig" >/dev/null 2>&1; then
     log_pass
@@ -89,7 +89,7 @@ fi
 
 # Test 3: Generate with minisign, sign with minizign, verify with minisign
 log_test "Generate(C) → Sign(Zig) → Verify(C)"
-printf "\n\n" | $MINISIGN -G -p "$TEST_DIR/test3.pub" -s "$TEST_DIR/test3.key" >/dev/null 2>&1
+printf "\n\n" | $MINISIGN -G -E -p "$TEST_DIR/test3.pub" -s "$TEST_DIR/test3.key" >/dev/null 2>&1
 printf "\n" | $MINIZIGN -S -s "$TEST_DIR/test3.key" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test3.txt.minisig" >/dev/null 2>&1
 if $MINISIGN -V -p "$TEST_DIR/test3.pub" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test3.txt.minisig" >/dev/null 2>&1; then
     log_pass
@@ -109,7 +109,7 @@ fi
 
 # Test 5: Generate with minisign (with password), sign and verify cross-implementation
 log_test "Generate(C, encrypted) → Sign(Zig) → Verify(C)"
-printf "testpass\ntestpass\n" | $MINISIGN -G -p "$TEST_DIR/test5.pub" -s "$TEST_DIR/test5.key" >/dev/null 2>&1
+printf "testpass\ntestpass\n" | $MINISIGN -G -E -p "$TEST_DIR/test5.pub" -s "$TEST_DIR/test5.key" >/dev/null 2>&1
 echo "testpass" | $MINIZIGN -S -s "$TEST_DIR/test5.key" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test5.txt.minisig" >/dev/null 2>&1
 if $MINISIGN -V -p "$TEST_DIR/test5.pub" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test5.txt.minisig" >/dev/null 2>&1; then
     log_pass
@@ -129,7 +129,7 @@ fi
 
 # Test 7: Verify public key format compatibility
 log_test "Public key format compatibility"
-$MINISIGN -G -W -p "$TEST_DIR/test7a.pub" -s "$TEST_DIR/test7.key" >/dev/null 2>&1
+$MINISIGN -G -E -W -p "$TEST_DIR/test7a.pub" -s "$TEST_DIR/test7.key" >/dev/null 2>&1
 $MINIZIGN -R -s "$TEST_DIR/test7.key" -p "$TEST_DIR/test7b.pub" >/dev/null 2>&1
 if cmp -s "$TEST_DIR/test7a.pub" "$TEST_DIR/test7b.pub"; then
     log_pass
@@ -139,7 +139,7 @@ fi
 
 # Test 8: Verify signature format compatibility
 log_test "Signature format compatibility"
-printf "\n\n" | $MINISIGN -G -p "$TEST_DIR/test8.pub" -s "$TEST_DIR/test8.key" >/dev/null 2>&1
+printf "\n\n" | $MINISIGN -G -E -p "$TEST_DIR/test8.pub" -s "$TEST_DIR/test8.key" >/dev/null 2>&1
 printf "\n" | $MINISIGN -S -s "$TEST_DIR/test8.key" -m "$TEST_DIR/test.txt" -x "$TEST_DIR/test8a.txt.minisig" >/dev/null 2>&1
 printf "\n" | $MINIZIGN -S -s "$TEST_DIR/test8.key" -m "$TEST_DIR/test.txt" -o "$TEST_DIR/test8b.txt.minisig" >/dev/null 2>&1
 
