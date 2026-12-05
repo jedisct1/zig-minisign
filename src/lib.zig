@@ -42,7 +42,7 @@ fn hashFile(hasher: anytype, io: Io, fd: File) !void {
     var buf: [heap.page_size_max]u8 = undefined;
     var reader = fd.reader(io, &buf);
     var hashed = reader.interface.hashed(hasher, &.{});
-    _ = try hashed.reader.discardRemaining();
+    _ = hashed.reader.discardRemaining() catch return reader.err.?;
 }
 
 pub const Signature = struct {
@@ -110,10 +110,7 @@ pub const Signature = struct {
     const max_file_size = 32768;
 
     pub fn fromFile(allocator: mem.Allocator, path: []const u8, io: Io) !Signature {
-        const fd = try Dir.cwd().openFile(io, path, .{});
-        defer fd.close(io);
-        var file_reader = fd.reader(io, &.{});
-        const sig_str = try file_reader.interface.allocRemaining(allocator, .limited(max_file_size));
+        const sig_str = try Dir.cwd().readFileAlloc(io, path, allocator, .limited(max_file_size));
         defer allocator.free(sig_str);
         return Signature.decode(allocator, sig_str);
     }
@@ -222,10 +219,7 @@ pub const PublicKey = struct {
     }
 
     pub fn fromFile(allocator: mem.Allocator, pks: []PublicKey, path: []const u8, io: Io) ![]PublicKey {
-        const fd = try Dir.cwd().openFile(io, path, .{});
-        defer fd.close(io);
-        var file_reader = fd.reader(io, &.{});
-        const pk_str = try file_reader.interface.allocRemaining(allocator, .limited(4096));
+        const pk_str = try Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096));
         defer allocator.free(pk_str);
         return PublicKey.decode(pks, pk_str);
     }
@@ -305,8 +299,11 @@ pub const PublicKey = struct {
 
         var buf: [256]u8 = undefined;
         var file_writer = atomic.file.writer(io, &buf);
-        const writer = &file_writer.interface;
+        self.writeTo(&file_writer.interface) catch return file_writer.err.?;
+        try atomic.replace(io);
+    }
 
+    fn writeTo(self: PublicKey, writer: *Io.Writer) Io.Writer.Error!void {
         const name = if (self.isSlhDsa()) "minisign2" else "minisign";
         try writer.print("untrusted comment: {s} public key {X:0>16}\n", .{ name, mem.readInt(u64, &self.key_id, Endian.little) });
 
@@ -322,7 +319,6 @@ pub const PublicKey = struct {
         try writer.writeAll("\n");
 
         try writer.flush();
-        try atomic.replace(io);
     }
 };
 
@@ -442,10 +438,7 @@ pub const SecretKey = struct {
     }
 
     pub fn fromFile(allocator: mem.Allocator, path: []const u8, io: Io) !SecretKey {
-        const fd = try Dir.cwd().openFile(io, path, .{});
-        defer fd.close(io);
-        var file_reader = fd.reader(io, &.{});
-        const sk_str = try file_reader.interface.allocRemaining(allocator, .limited(4096));
+        const sk_str = try Dir.cwd().readFileAlloc(io, path, allocator, .limited(4096));
         defer allocator.free(sk_str);
         return SecretKey.decode(allocator, sk_str);
     }
@@ -654,8 +647,11 @@ pub const SecretKey = struct {
 
         var buf: [4096]u8 = undefined;
         var file_writer = atomic.file.writer(io, &buf);
-        const writer = &file_writer.interface;
+        self.writeTo(&file_writer.interface) catch return file_writer.err.?;
+        try atomic.replace(io);
+    }
 
+    fn writeTo(self: *const SecretKey, writer: *Io.Writer) Io.Writer.Error!void {
         try writer.writeAll(self.untrusted_comment);
         try writer.writeAll("\n");
 
@@ -677,7 +673,6 @@ pub const SecretKey = struct {
         try writer.writeAll("\n");
 
         try writer.flush();
-        try atomic.replace(io);
     }
 };
 
