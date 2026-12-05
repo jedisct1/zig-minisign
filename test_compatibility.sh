@@ -191,6 +191,50 @@ else
     log_fail "Keys or signatures were not found, or got overwritten"
 fi
 
+log_test "SLH-DSA: Use a minisign key with minizign"
+KEY="$TEST_DIR/test11"
+if {
+    $MINISIGN -G -W -s "$KEY.key" -p "$KEY.pub" &&
+    grep -q "^U0" "$KEY.pub" &&
+    $MINIZIGN -R -s "$KEY.key" -p "$KEY-zig.pub" &&
+    cmp "$KEY.pub" "$KEY-zig.pub" &&
+    $MINIZIGN -S -s "$KEY.key" -m "$TEST_DIR/test.txt" -t "" &&
+    $MINISIGN -V -H -p "$KEY.pub" -m "$TEST_DIR/test.txt"
+} >/dev/null 2>&1; then
+    log_pass
+else
+    log_fail "Incompatible keys or signatures"
+fi
+
+log_test "SLH-DSA: Use a minizign key with minisign"
+KEY="$TEST_DIR/test12"
+if {
+    echo | $MINIZIGN -G -s "$KEY.key" -p "$KEY.pub" &&
+    grep -q "^U0" "$KEY.pub" &&
+    $MINISIGN -R -s "$KEY.key" -p "$KEY-c.pub" &&
+    cmp "$KEY.pub" "$KEY-c.pub" &&
+    $MINISIGN -S -s "$KEY.key" -p "$KEY.pub" -m "$TEST_DIR/test.txt" &&
+    $MINIZIGN -V -p "$KEY.pub" -m "$TEST_DIR/test.txt"
+} >/dev/null 2>&1; then
+    log_pass
+else
+    log_fail "Incompatible keys or signatures"
+fi
+
+log_test "SLH-DSA: Change the password with both tools"
+if {
+    printf "c\nc\n" | $MINISIGN -C -s "$KEY.key" &&
+    printf "c\nzig\nzig\n" | $MINIZIGN -K -s "$KEY.key" &&
+    echo zig | $MINISIGN -C -W -s "$KEY.key" &&
+    rm "$TEST_DIR/test.txt.minisig2" &&
+    $MINIZIGN -S -s "$KEY.key" -m "$TEST_DIR/test.txt" &&
+    $MINISIGN -V -p "$KEY.pub" -m "$TEST_DIR/test.txt"
+} >/dev/null 2>&1; then
+    log_pass
+else
+    log_fail "The key can't be used any more"
+fi
+
 # Summary
 echo ""
 echo "=== Test Summary ==="
