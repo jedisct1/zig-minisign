@@ -29,6 +29,7 @@ If you only need the `minizign` module as a dependency, pass `-Dno-cli` (or `.@"
 ```text
 Usage:
     -h, --help                       Display this help and exit
+    -v, --version                    Display version and exit
     -p, --publickey-path <PATH>      Public key path to a file
     -P, --publickey <STRING>         Public key, as a BASE64-encoded string
     -s, --secretkey-path <PATH>      Secret key path to a file
