@@ -12,8 +12,8 @@
     },
     .dependencies = .{
         .slh_dsa = .{
-            .url = "git+https://github.com/jedisct1/zig-slh-dsa?ref=0.1.2#dbb864919d83e31c043f25343b9c720e1f793dae",
-            .hash = "slh_dsa-0.1.2-Wu8MCl7VAADsFRPduxSGTq3tn2mYlUjwTMJYojW-4oO_",
+            .url = "git+https://github.com/jedisct1/zig-slh-dsa?ref=0.1.3#e35c8b88f3eddb9720f670f13a80b80f42bd9f8a",
+            .hash = "slh_dsa-0.1.3-Wu8MCqraAACenMMMjFCc5F6O2dz-g5gfxJHpNaMkrl2Y",
         },
     },
 }
